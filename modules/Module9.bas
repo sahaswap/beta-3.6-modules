@@ -167,12 +167,12 @@ If exportMode = "PIVOT" Then
                         pLastRowSource = .Cells(.Rows.count, pHeadCol).End(xlUp).row
                         If pLastRowSource >= pHeaderRow Then
                             If Not pHeaderCopied Then
-                                SafeCopy .Range(.Cells(pHeaderRow, pHeadCol), .UsedRange.SpecialCells(xlCellTypeLastCell)), wsPivScratch.Range("A1")
+                                .Range(.Cells(pHeaderRow, pHeadCol), .UsedRange.SpecialCells(xlCellTypeLastCell)).Copy Destination:=wsPivScratch.Range("A1")
                                 pHeaderCopied = True
                             Else
                                 If pLastRowSource > pHeaderRow Then
                                     pLastRowMaster = wsPivScratch.Cells(wsPivScratch.Rows.count, "A").End(xlUp).row + 1
-                                    SafeCopy .Range(.Cells(pHeaderRow + 1, pHeadCol), .UsedRange.SpecialCells(xlCellTypeLastCell)), wsPivScratch.Range("A" & pLastRowMaster)
+                                    .Range(.Cells(pHeaderRow + 1, pHeadCol), .UsedRange.SpecialCells(xlCellTypeLastCell)).Copy Destination:=wsPivScratch.Range("A" & pLastRowMaster)
                                 End If
                             End If
                         End If
@@ -190,7 +190,7 @@ If exportMode = "PIVOT" Then
     Set newWbPiv = Workbooks.Add
     newWbPiv.Sheets(1).Name = "Pivot Data"
     If wsPivScratch.UsedRange.Cells.count > 0 Then
-        SafeCopy wsPivScratch.UsedRange, newWbPiv.Sheets("Pivot Data").Range("A1")
+        wsPivScratch.UsedRange.Copy Destination:=newWbPiv.Sheets("Pivot Data").Range("A1")
     End If
 
     BuildEnPivots newWbPiv, "Pivot Data", "Pivot", "Pivot Data"
@@ -290,12 +290,12 @@ For Each objFile In objFolder.Files
 
                     If LastRowSource >= HeaderRow Then
                         If Not HeaderCopied Then
-                            SafeCopy .Range(.Cells(HeaderRow, HeadCol), .UsedRange.SpecialCells(xlCellTypeLastCell)), WsMaster.Range("A1")
+                            .Range(.Cells(HeaderRow, HeadCol), .UsedRange.SpecialCells(xlCellTypeLastCell)).Copy Destination:=WsMaster.Range("A1")
                             HeaderCopied = True
                         Else
                             If LastRowSource > HeaderRow Then
                                 LastRowMaster = WsMaster.Cells(WsMaster.Rows.count, "A").End(xlUp).row + 1
-                                SafeCopy .Range(.Cells(HeaderRow + 1, HeadCol), .UsedRange.SpecialCells(xlCellTypeLastCell)), WsMaster.Range("A" & LastRowMaster)
+                                .Range(.Cells(HeaderRow + 1, HeadCol), .UsedRange.SpecialCells(xlCellTypeLastCell)).Copy Destination:=WsMaster.Range("A" & LastRowMaster)
                             End If
                         End If
                     End If
@@ -319,7 +319,7 @@ Set WsRawTemp = wsHome.Parent.Sheets.Add(After:=wsHome)
 WsRawTemp.Name = "TempRawBackup"
 
 If WsMaster.UsedRange.Cells.count > 0 Then
-    SafeCopy WsMaster.UsedRange, WsRawTemp.Range("A1")
+    WsMaster.UsedRange.Copy Destination:=WsRawTemp.Range("A1")
 End If
 WsRawTemp.Visible = xlSheetVeryHidden
 
@@ -363,9 +363,11 @@ If Not drCrCell Is Nothing And Not benNameCell Is Nothing And Not origNameCell I
         WsMaster.Range(WsMaster.Cells(2, lastCol), WsMaster.Cells(LastRowMaster, lastCol)).FormulaR1C1 = _
         "=IF(RC" & drCrCol & "=""DR"", IF(RC" & benNameCol & "="""","""",RC" & benNameCol & "), IF(RC" & origNameCol & "="""","""",RC" & origNameCol & "))"
 
-        ' The new column looks like its neighbour - copied without the clipboard.
-        CopyLook WsMaster.Cells(1, lastCol - 1), WsMaster.Cells(1, lastCol)
-        CopyLook WsMaster.Cells(2, lastCol - 1), WsMaster.Range(WsMaster.Cells(2, lastCol), WsMaster.Cells(LastRowMaster, lastCol))
+        WsMaster.Cells(1, lastCol - 1).Copy
+        WsMaster.Cells(1, lastCol).PasteSpecial Paste:=xlPasteFormats
+        WsMaster.Range(WsMaster.Cells(2, lastCol - 1), WsMaster.Cells(LastRowMaster, lastCol - 1)).Copy
+        WsMaster.Range(WsMaster.Cells(2, lastCol), WsMaster.Cells(LastRowMaster, lastCol)).PasteSpecial Paste:=xlPasteFormats
+        Application.CutCopyMode = False
     End If
 End If
 
@@ -453,7 +455,7 @@ If exportMode = "EN" Then
     Set wsLB = newWb.Sheets(1)
     wsLB.Name = "Lookback Transactions"
     If WsMaster.UsedRange.Cells.count > 0 Then
-        SafeCopy WsMaster.UsedRange, wsLB.Range("A1")
+        WsMaster.UsedRange.Copy Destination:=wsLB.Range("A1")
     End If
 
     FilterRowsFast wsLB, 0, "", aDateColLB, True, lbStart, lbEnd
@@ -536,14 +538,14 @@ If exportMode = "EN" Then
     Set wsRawEN = newWb.Sheets(1)
     wsRawEN.Name = "Raw Transactions"
     If WsRawTemp.UsedRange.Cells.count > 0 Then
-        SafeCopy WsRawTemp.UsedRange, wsRawEN.Range("A1")
+        WsRawTemp.UsedRange.Copy Destination:=wsRawEN.Range("A1")
     End If
     CleanTransactionData wsRawEN
 
     Set wsAlertedEN = newWb.Sheets.Add(After:=newWb.Sheets(newWb.Sheets.count))
     wsAlertedEN.Name = "Alerted Transaction"
     If WsMaster.UsedRange.Cells.count > 0 Then
-        SafeCopy WsMaster.UsedRange, wsAlertedEN.Range("A1")
+        WsMaster.UsedRange.Copy Destination:=wsAlertedEN.Range("A1")
     End If
     FilterRowsFast wsAlertedEN, aColEN, "Yes", 0, False, 0, 0
 
@@ -563,7 +565,7 @@ If exportMode = "EN" Then
     Set wsNonEN = newWb.Sheets.Add(After:=newWb.Sheets(newWb.Sheets.count))
     wsNonEN.Name = "Non Alerted Transaction"
     If WsMaster.UsedRange.Cells.count > 0 Then
-        SafeCopy WsMaster.UsedRange, wsNonEN.Range("A1")
+        WsMaster.UsedRange.Copy Destination:=wsNonEN.Range("A1")
     End If
 
     If Not haveAlerted Then
@@ -622,7 +624,7 @@ If exportMode = "EN" Then
     Application.DisplayAlerts = True
 
     wsRealCD.Cells.Clear
-    SafeCopy newWb.Sheets("Alerted Transaction").UsedRange, wsRealCD.Range("A1")
+    newWb.Sheets("Alerted Transaction").UsedRange.Copy Destination:=wsRealCD.Range("A1")
 
     On Error Resume Next
     Module3.RefreshRuleNameTag
@@ -657,13 +659,13 @@ Set newWb = Workbooks.Add
 Set ws = newWb.Sheets(1)
 ws.Name = "Raw Transactions"
 If WsRawTemp.UsedRange.Cells.count > 0 Then
-    SafeCopy WsRawTemp.UsedRange, ws.Range("A1")
+    WsRawTemp.UsedRange.Copy Destination:=ws.Range("A1")
 End If
 
 Set wsExport = newWb.Sheets.Add(After:=newWb.Sheets(newWb.Sheets.count))
 wsExport.Name = "CP Selection"
 If WsMaster.UsedRange.Cells.count > 0 Then
-    SafeCopy WsMaster.UsedRange, wsExport.Range("A1")
+    WsMaster.UsedRange.Copy Destination:=wsExport.Range("A1")
 End If
 
 TransCol = 0: AlertCol = 0
@@ -680,7 +682,7 @@ Dim wsDeDupe As Worksheet
 Set wsDeDupe = newWb.Sheets.Add(After:=newWb.Sheets(newWb.Sheets.count))
 wsDeDupe.Name = "DeDupe"
 If wsExport.UsedRange.Cells.count > 0 Then
-    SafeCopy wsExport.UsedRange, wsDeDupe.Range("A1")
+    wsExport.UsedRange.Copy Destination:=wsDeDupe.Range("A1")
 End If
 
 Set wsExport = wsDeDupe
@@ -781,7 +783,7 @@ If lastRowCP > 1 Then
         On Error GoTo CancelHandler
 
         ' PIVOT 3: ENHANCED TEMPORAL PIVOT
-        SafeCopyPivot pt.TableRange2, wsPivot.Range("K3")
+        pt.TableRange2.Copy Destination:=wsPivot.Range("K3")
         Dim pt3 As PivotTable
         Set pt3 = wsPivot.Range("K3").PivotTable
         pt3.Name = "TemporalPivot_Enhanced"
@@ -800,7 +802,7 @@ If lastRowCP > 1 Then
         On Error GoTo CancelHandler
 
         ' PIVOT 4: DR/CR INVERTED PIVOT
-        SafeCopyPivot pt.TableRange2, wsPivot.Range("Q3")
+        pt.TableRange2.Copy Destination:=wsPivot.Range("Q3")
         Dim pt4 As PivotTable
         Set pt4 = wsPivot.Range("Q3").PivotTable
         pt4.Name = "DrCrTemporalPivot"
@@ -850,7 +852,7 @@ DiscardPreviousExport finalSavePath
 Application.DisplayAlerts = True
 
 wsRealCD.Cells.Clear
-SafeCopy newWb.Sheets("DeDupe").UsedRange, wsRealCD.Range("A1")
+newWb.Sheets("DeDupe").UsedRange.Copy Destination:=wsRealCD.Range("A1")
 
 With wsRealCD.Cells
     .WrapText = False
@@ -1068,7 +1070,7 @@ Private Sub BuildEnPivots(ByVal wb As Workbook, ByVal dataSheet As String, _
     Set wsPvScratch = wb.Sheets.Add(After:=wb.Sheets(wb.Sheets.count))
     wsPvScratch.Visible = xlSheetVeryHidden
     If wsData.UsedRange.Cells.count > 0 Then
-        SafeCopy wsData.UsedRange, wsPvScratch.Range("A1")
+        wsData.UsedRange.Copy Destination:=wsPvScratch.Range("A1")
     End If
     On Error GoTo 0
     If wsPvScratch Is Nothing Then GoTo SkipDateGroupedPivots
@@ -1106,7 +1108,7 @@ Private Sub BuildEnPivots(ByVal wb As Workbook, ByVal dataSheet As String, _
         On Error GoTo 0
 
         ' PIVOT 3: ENHANCED TEMPORAL
-        SafeCopyPivot ptx.TableRange2, wsPv.Range("K3")
+        ptx.TableRange2.Copy Destination:=wsPv.Range("K3")
         Set ptE = wsPv.Range("K3").PivotTable
         ptE.Name = "TemporalPivot_Enhanced"
         On Error Resume Next
@@ -1123,7 +1125,7 @@ Private Sub BuildEnPivots(ByVal wb As Workbook, ByVal dataSheet As String, _
         On Error GoTo 0
 
         ' PIVOT 4: DR/CR INVERTED
-        SafeCopyPivot ptx.TableRange2, wsPv.Range("Q3")
+        ptx.TableRange2.Copy Destination:=wsPv.Range("Q3")
         Set ptD = wsPv.Range("Q3").PivotTable
         ptD.Name = "DrCrTemporalPivot"
         On Error Resume Next
@@ -1406,96 +1408,13 @@ Private Sub CleanTransactionData(ByVal ws As Worksheet)
             ws.Cells(1, lastC).Value = "Counterparty"
             ws.Range(ws.Cells(2, lastC), ws.Cells(lastR, lastC)).FormulaR1C1 = _
                 "=IF(RC" & drCol & "=""DR"", IF(RC" & benCol & "="""","""",RC" & benCol & "), IF(RC" & orgCol & "="""","""",RC" & orgCol & "))"
-            ' The new column looks like its neighbour - copied without the clipboard.
-            CopyLook ws.Cells(1, lastC - 1), ws.Cells(1, lastC)
-            CopyLook ws.Cells(2, lastC - 1), ws.Range(ws.Cells(2, lastC), ws.Cells(lastR, lastC))
+            ws.Cells(1, lastC - 1).Copy
+            ws.Cells(1, lastC).PasteSpecial Paste:=xlPasteFormats
+            ws.Range(ws.Cells(2, lastC - 1), ws.Cells(lastR, lastC - 1)).Copy
+            ws.Range(ws.Cells(2, lastC), ws.Cells(lastR, lastC)).PasteSpecial Paste:=xlPasteFormats
+            Application.CutCopyMode = False
         End If
     End If
 
     On Error GoTo 0
-End Sub
-
-' ==========================================================
-' Copies that survive a busy clipboard. Range.Copy and PasteSpecial go
-' through the Windows clipboard, which another program or the VDI's
-' clipboard sync can be holding: the copy then fails ("couldn't free up
-' space on the Clipboard") or pastes the wrong thing.
-' ==========================================================
-
-' src copied to dest (its top-left cell) with Range.Copy as before, tried 3
-' times when the clipboard is busy; still failing, the values and number
-' formats are copied without the clipboard (CopyRangeValues).
-Private Sub SafeCopy(ByVal src As Range, ByVal dest As Range)
-    Dim tries As Long, failed As Boolean
-    For tries = 1 To 3
-        On Error Resume Next
-        src.Copy Destination:=dest
-        failed = (Err.Number <> 0)
-        Err.Clear
-        On Error GoTo 0
-        If Not failed Then Exit For
-        Application.CutCopyMode = False
-        Application.Wait Now + TimeSerial(0, 0, 1)    ' a second for the other program to let go
-    Next tries
-    Application.CutCopyMode = False
-    If failed Then CopyRangeValues src, dest
-End Sub
-
-' A pivot table copied (Range.Copy makes a second pivot table there), tried 3
-' times when the clipboard is busy; the last try reports its own error.
-Private Sub SafeCopyPivot(ByVal src As Range, ByVal dest As Range)
-    Dim tries As Long
-    For tries = 1 To 2
-        On Error Resume Next
-        src.Copy Destination:=dest
-        If Err.Number = 0 Then
-            On Error GoTo 0
-            Application.CutCopyMode = False
-            Exit Sub
-        End If
-        Err.Clear
-        On Error GoTo 0
-        Application.CutCopyMode = False
-        Application.Wait Now + TimeSerial(0, 0, 1)    ' a second for the other program to let go
-    Next tries
-    src.Copy Destination:=dest
-    Application.CutCopyMode = False
-End Sub
-
-' src's values and number formats copied to dest without the clipboard: the
-' formats first, so a text column (leading zeros, long IDs) stays text, then
-' the values in blocks of rows (no huge array for a big sheet); the header
-' row keeps its look.
-Private Sub CopyRangeValues(ByVal src As Range, ByVal dest As Range)
-    Const BLOCK As Long = 20000
-    Dim nR As Long, nC As Long, r As Long, n As Long, c As Long
-    nR = src.Rows.count
-    nC = src.Columns.count
-    For c = 1 To nC
-        dest.Cells(1, c).NumberFormat = src.Cells(1, c).NumberFormat
-        If nR > 1 Then dest.Cells(2, c).Resize(nR - 1, 1).NumberFormat = src.Cells(2, c).NumberFormat
-    Next c
-    For r = 1 To nR Step BLOCK
-        n = nR - r + 1
-        If n > BLOCK Then n = BLOCK
-        dest.Cells(r, 1).Resize(n, nC).Value = src.Cells(r, 1).Resize(n, nC).Value
-    Next r
-    For c = 1 To nC
-        CopyLook src.Cells(1, c), dest.Cells(1, c)
-    Next c
-End Sub
-
-' The look of src's first cell - number format, bold, font colour, fill,
-' alignment, wrapping - given to every cell of dest, without the clipboard.
-Private Sub CopyLook(ByVal src As Range, ByVal dest As Range)
-    On Error Resume Next
-    With src.Cells(1, 1)
-        dest.NumberFormat = .NumberFormat
-        dest.Font.Bold = .Font.Bold
-        dest.Font.Color = .Font.Color
-        If .Interior.ColorIndex <> xlColorIndexNone Then dest.Interior.Color = .Interior.Color
-        dest.HorizontalAlignment = .HorizontalAlignment
-        dest.VerticalAlignment = .VerticalAlignment
-        dest.WrapText = .WrapText
-    End With
 End Sub
