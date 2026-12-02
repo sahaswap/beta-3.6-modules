@@ -21,9 +21,9 @@ Attribute VB_Name = "modInstallUpdate"
 '     form offers CTS Report for counterparties); ThisWorkbook
 '     fits Sheet1 to the window on opening
 '   - PDF Merge's macro asks Module2 first (PdfMergeAllStart), which
-'     merges every entity in one go once Backend_Settings B5 holds the
-'     OSDD Merge All flow's Run URL (Alt+F8 PdfMergeAllSetup); with B5
-'     empty the button is as before
+'     merges every entity in one go with the OSDD Merge All flow, whose
+'     Run URL goes in Backend_Settings B4 in place of the one-entity
+'     flow's
 '   - Sheet1's code: a name typed or pasted in J13 / J18-J22 fills the
 '     Negative News cell beside it with the name OSDD Search will search
 '     (Module2 OsddFillNegNews); ThisWorkbook: Ctrl+V on Sheet1 pastes as
@@ -65,8 +65,8 @@ Private Const RESET_LINE As String = _
     "ws.Range(""J5:J11, J13:J15, J18:J23, T18:T23, G27, L27:S27, T27:U27, V14:AB14, V18:AB22"").Value = """""
 ' How much of RESET_LINE every earlier version of that line shares.
 Private Const RESET_PREFIX As Long = 54
-' PDF Merge's first line: Module2 merges every entity in one go once
-' Backend_Settings B5 holds the OSDD Merge All flow's Run URL (v4.12).
+' PDF Merge's first line: Module2 merges every entity in one go with the
+' OSDD Merge All flow, whose Run URL goes in Backend_Settings B4 (v4.12).
 Private Const MERGE_HOOK As String = _
     "If Module2.PdfMergeAllStart() Then Exit Sub   ' every entity at once (Module2 v4.12)"
 
@@ -371,8 +371,8 @@ Private Function PatchCode(ByVal proj As Object) As String
                         "InStr(1, txt, ""Inputs"", vbTextCompare) = 0) Or _"
                     nNavy = nNavy + 1
                 ElseIf t = "Sub Trigger_PAD_Merge_Flow()" Or t = "Public Sub Trigger_PAD_Merge_Flow()" Then
-                    ' PDF Merge asks Module2 first: every entity in one go once
-                    ' Backend_Settings B5 holds the OSDD Merge All flow's Run URL.
+                    ' PDF Merge asks Module2 first: every entity in one go with the
+                    ' OSDD Merge All flow (its Run URL in Backend_Settings B4).
                     If hasMergeHook Then
                         nMergeAllDone = nMergeAllDone + 1
                     ElseIf mergeAllReady Then
@@ -453,7 +453,7 @@ Private Function PatchCode(ByVal proj As Object) As String
     out = out & Item(nMergeCase, 1, "PDF Merge: Counterparty 6 choice removed")
     out = out & Item(nMergeMsg, 1, "PDF Merge: 'enter a number from 0 to 5'")
     If mergeAllReady Or nMergeAllDone > 0 Then
-        out = out & Item(nMergeAll + nMergeAllDone, 1, "PDF Merge: every entity in one go, once B5 has the flow's Run URL" & _
+        out = out & Item(nMergeAll + nMergeAllDone, 1, "PDF Merge: every entity in one go (B4: the OSDD Merge All flow's Run URL)" & _
             IIf(nMergeAll = 0 And nMergeAllDone > 0, " (already)", ""))
     Else
         out = out & "   NOT DONE  PDF Merge for every entity - it needs this update's Module2.bas" & vbCrLf

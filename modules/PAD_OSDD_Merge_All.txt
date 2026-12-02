@@ -25,9 +25,8 @@ SET UP (once)
    and close the designer.
 3. In the Power Automate console: the flow's ... menu > Properties >
    Details > Run URL - copy it.
-4. In the tool: Alt+F8 > PdfMergeAllSetup > Run, paste the Run URL, OK.
-   (It goes in Backend_Settings B5. Run it again with the box empty to
-   go back to one entity at a time.)
+4. In the tool: paste the Run URL into Backend_Settings B4, in place of
+   the one-entity flow's - B4 is the cell PDF Merge reads.
 
 
 USING IT
@@ -40,9 +39,8 @@ USING IT
 - If the flow stops with an error on "Merge PDF files", a merged PDF is
   probably open: close it and click PDF Merge again. The entities after
   that one weren't merged; the new click redoes them all.
-- To merge one entity from files you pick (for example to put a
-  flagged page in): Alt+F8 > PdfMergeOneEntity - the old prompt and
-  file picker.
+- To merge PDFs you pick (for example to put a flagged page in): run
+  the one-entity flow from the Power Automate console.
 - The order is one setting at the top of Module2:
   MERGE_ALL_HIGHEST_FIRST (True: highest search number first;
   False: 1, 2, 3 ...).

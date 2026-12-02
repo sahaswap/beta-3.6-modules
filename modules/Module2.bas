@@ -600,12 +600,11 @@ Private m_warmGoogle As Boolean
 Private m_edgePath As String
 
 ' PDF Merge for every entity at once (v4.12): the Backend_Settings cell that
-' holds the OSDD Merge All flow's Run URL, the order each entity's PDFs go in
-' (highest search number first, as the one-entity merge sorts them), and
-' PdfMergeOneEntity's switch for one click of the one-entity merge.
-Private Const MERGE_ALL_URL_CELL As String = "B5"
+' holds the OSDD Merge All flow's Run URL - B4, PDF Merge's own cell, where
+' the one-entity flow's was - and the order each entity's PDFs go in
+' (highest search number first, as the one-entity merge sorted them).
+Private Const MERGE_ALL_URL_CELL As String = "B4"
 Private Const MERGE_ALL_HIGHEST_FIRST As Boolean = True
-Private m_mergeOneEntity As Boolean
 
 ' The ECM import watcher (EcmWatchTick): when its next check is due, and
 ' whether an import is running.
@@ -8339,16 +8338,14 @@ End Sub
 '==================================================================
 ' PDF Merge for every entity at once (v4.12)
 '
-' Once Backend_Settings B5 holds the Run URL of the "OSDD Merge All"
-' Power Automate Desktop flow (PAD_OSDD_Merge_All.txt; Alt+F8
-' PdfMergeAllSetup puts it there), the PDF Merge button - Module10's
-' Trigger_PAD_Merge_Flow, which asks PdfMergeAllStart first - merges the
-' customer's and every counterparty's search PDFs in one go. Each goes
-' into the case folder under the name the one-entity merge gives it,
+' With the Run URL of the "OSDD Merge All" Power Automate Desktop flow
+' (PAD_OSDD_Merge_All.txt) in Backend_Settings B4, where the one-entity
+' flow's was, the PDF Merge button - Module10's Trigger_PAD_Merge_Flow,
+' which asks PdfMergeAllStart first - merges the customer's and every
+' counterparty's search PDFs in one go, with no question. Each goes into
+' the case folder under the name the one-entity merge gave it,
 ' <ECM>_<Alert>_<customer name>_MergedOSDD.pdf or
-' <ECM>_<Alert>_CP<k>_<name>_MergedOSDD.pdf, so merging again replaces
-' it. With B5 empty the button asks for one entity, as before; Alt+F8
-' PdfMergeOneEntity always does.
+' <ECM>_<Alert>_CP<k>_<name>_MergedOSDD.pdf, so merging again replaces it.
 '
 ' The choosing is done here and the flow only merges. Each entity's
 ' search PDFs for this case and alert ("<ECM>_<Alert>_CP1_<n>_...") in
@@ -8362,8 +8359,8 @@ End Sub
 '==================================================================
 
 ' The PDF Merge button asks this first. True when it has dealt with the
-' click - started the flow, or said why it couldn't; False to let the
-' button ask for one entity, as before (B5 empty, or PdfMergeOneEntity).
+' click - started the flow, or said why it couldn't; False only with B4
+' empty, which the button then reports.
 Public Function PdfMergeAllStart() As Boolean
     Dim url As String, ws As Worksheet, FSO As Object, fl As Object, picked As Collection
     Dim ecmRaw As String, alertRaw As String, caseDir As String, srcDir As String, root As String
@@ -8371,10 +8368,6 @@ Public Function PdfMergeAllStart() As Boolean
     Dim pdfNames As New Collection, r As Long, i As Long, k As Long, jobDir As String, msg As String
     Dim nFlagged As Long, total As Long, totalFlagged As Long, mergedPath As String, errNum As Long
 
-    If m_mergeOneEntity Then
-        m_mergeOneEntity = False
-        Exit Function
-    End If
     On Error Resume Next
     url = Trim$(CStr(ThisWorkbook.Sheets("Backend_Settings").Range(MERGE_ALL_URL_CELL).Value))
     Set ws = ThisWorkbook.Sheets("Sheet1")
@@ -8383,7 +8376,7 @@ Public Function PdfMergeAllStart() As Boolean
     PdfMergeAllStart = True
     If LCase$(Left$(url, 17)) <> "ms-powerautomate:" Then
         MsgBox "Backend_Settings " & MERGE_ALL_URL_CELL & " doesn't hold a Power Automate Run URL " & _
-            "(one starts ms-powerautomate:). Alt+F8 PdfMergeAllSetup puts the right one there.", _
+            "(one starts ms-powerautomate:). Paste the OSDD Merge All flow's Run URL there.", _
             vbExclamation, "PDF Merge"
         Exit Function
     End If
@@ -8475,7 +8468,7 @@ Public Function PdfMergeAllStart() As Boolean
         On Error GoTo 0
         If totalFlagged > 0 Then
             msg = "The only search PDFs for this case and alert are flagged ones (" & totalFlagged & _
-                ") - nothing to merge. Alt+F8 PdfMergeOneEntity merges files you pick."
+                ") - nothing to merge."
         Else
             msg = "There are no search PDFs for this case and alert in its OSDD Searches folder - " & _
                 "nothing to merge."
@@ -8494,61 +8487,13 @@ Public Function PdfMergeAllStart() As Boolean
     End If
     If Err.Number <> 0 Then
         MsgBox "Power Automate couldn't be started (" & Err.Description & "). Check the Run URL in " & _
-            "Backend_Settings " & MERGE_ALL_URL_CELL & " (Alt+F8 PdfMergeAllSetup).", vbExclamation, "PDF Merge"
+            "Backend_Settings " & MERGE_ALL_URL_CELL & ".", vbExclamation, "PDF Merge"
     End If
     On Error GoTo 0
     Exit Function
 Fail:
     MsgBox "PDF Merge stopped: error " & Err.Number & ": " & Err.Description, vbExclamation, "PDF Merge"
 End Function
-
-' Alt+F8, once: puts the OSDD Merge All flow's Run URL in Backend_Settings
-' B5 (PAD_OSDD_Merge_All.txt says where Power Automate shows it). Empty
-' turns the one-click merge off again.
-Public Sub PdfMergeAllSetup()
-    Dim ws As Worksheet, v As Variant, url As String, wasProt As Boolean
-    On Error Resume Next
-    Set ws = ThisWorkbook.Sheets("Backend_Settings")
-    On Error GoTo Fail
-    If ws Is Nothing Then
-        MsgBox "This workbook has no Backend_Settings sheet.", vbExclamation, "PDF Merge"
-        Exit Sub
-    End If
-    v = Application.InputBox("Paste the Run URL of the OSDD Merge All flow (Power Automate: the " & _
-        "flow's Properties > Details > Run URL)." & vbCrLf & vbCrLf & _
-        "Leave it empty to merge one entity at a time again.", "PDF Merge for every entity", _
-        Trim$(CStr(ws.Range(MERGE_ALL_URL_CELL).Value)), Type:=2)
-    If VarType(v) = vbBoolean Then Exit Sub                   ' Cancel
-    url = Trim$(CStr(v))
-    If url <> "" And LCase$(Left$(url, 17)) <> "ms-powerautomate:" Then
-        MsgBox "That isn't a Run URL - one starts ms-powerautomate:. Nothing was changed.", _
-            vbExclamation, "PDF Merge"
-        Exit Sub
-    End If
-    wasProt = ws.ProtectContents
-    If wasProt Then ws.Unprotect Password:="p7ss"
-    If Trim$(CStr(ws.Range("A5").Value)) = "" Then ws.Range("A5").Value = "Flow_MergeAll"
-    ws.Range(MERGE_ALL_URL_CELL).Value = url
-    If wasProt Then ws.Protect Password:="p7ss"
-    MsgBox IIf(url = "", "One-click merge is off: PDF Merge asks for one entity, as before.", _
-        "Saved. PDF Merge now merges every entity in one go. Stop the Merge Watcher flow first " & _
-        "if it is running - Power Automate runs one flow at a time."), vbInformation, "PDF Merge"
-    Exit Sub
-Fail:
-    MsgBox "Backend_Settings couldn't be changed (" & Err.Description & "). Put the Run URL in its " & _
-        "cell " & MERGE_ALL_URL_CELL & " by hand.", vbExclamation, "PDF Merge"
-End Sub
-
-' Alt+F8: the one-entity PDF Merge - pick the entity, then the PDFs - even
-' with the Run URL in B5, e.g. to put a flagged page in by hand.
-Public Sub PdfMergeOneEntity()
-    m_mergeOneEntity = True
-    On Error Resume Next
-    Application.Run "'" & ThisWorkbook.Name & "'!Trigger_PAD_Merge_Flow"
-    If Err.Number <> 0 Then MsgBox "PDF Merge didn't run: " & Err.Description, vbExclamation, "PDF Merge"
-    On Error GoTo 0
-    m_mergeOneEntity = False
-End Sub
 
 ' "<ECM>_<Alert>" as every search file's name starts: the two parts as
 ' SanitizeFileNamePart leaves them, spaces as "_", no "__", and no "_" at
