@@ -140,6 +140,7 @@ Private Const MB_ICONINFO    As Long = &H40
 Private Const MB_TOPMOST     As Long = &H40000
 Private Const MB_SETFOREGROUND As Long = &H10000
 Private Const MB_SYSTEMMODAL As Long = &H1000
+Private Const MB_DEFBUTTON2  As Long = &H100
 Private Const IDOK     As Long = 1
 Private Const IDYES    As Long = 6
 Private Const IDNO     As Long = 7
@@ -339,6 +340,14 @@ Private Const SOLVE_CLOSE_WAIT_SEC As Long = 35
 ' 2 retries the window opens after ~2 renders (~10-15s) on a genuinely
 ' stuck search, not on the first transient hit.
 Private Const HUMAN_SOLVE_RETRY_THRESHOLD As Long = 2    ' retries before opening solve tabs
+' Google's "I'm not a robot" page (v4.4). A CAPTCHA-size page opens the
+' solve windows only when its PDF is that page (PdfIsRobotCheck, by its
+' title); any other small page - "Verifying your request", a search that
+' found little, a page caught mid-load - opened them for nothing, with no
+' check in them. False = no mid-run windows for it either: a blocked search
+' is retried, then offered for the Visible re-run at the end of the run.
+' The privacy-page windows are not affected.
+Private Const ROBOT_SOLVE_WINDOWS_ENABLED As Boolean = True
 
 ' ---- Google's privacy page (v4.2) ----
 ' Where Google counts the VDI's traffic as needing cookie consent, a
@@ -542,8 +551,9 @@ Private m_solveSawTitle As Boolean
 ' search prints the page instead - far smaller than results, so it is taken
 ' as a CAPTCHA.
 '   m_solveURL           - the search behind the pending solve; the solve
-'                          windows open it, so the page shows where the
-'                          analyst can click Continue. Never logged: it
+'                          windows open it, on the profile Google stopped,
+'                          so the check shows there (v4.4: they open for the
+'                          "I'm not a robot" page only). Never logged: it
 '                          holds the names searched.
 '   m_postSolveOn        - a solve window has run this run: the headless
 '                          results after it are counted (LogPostSolveTally)
@@ -556,6 +566,10 @@ Private m_postSolveOn As Boolean
 Private m_postSolveDone As Long
 Private m_postSolveSmall As Long
 Private m_visibleCheckDeclined As Boolean
+' Small pages the analyst kept as the result in Visible mode (v4.4) - Google
+' found little or nothing for the search. Keyed by lower-case path, this
+' run only; TaskHasGoodResult and the final sweep take them as results.
+Private m_smallAccepted As Collection
 
 ' The ECM import watcher (EcmWatchTick): when its next check is due, and
 ' whether an import is running.
@@ -599,6 +613,7 @@ m_postSolveOn = False
 m_postSolveDone = 0
 m_postSolveSmall = 0
 m_visibleCheckDeclined = False
+Set m_smallAccepted = New Collection
 
 ' ---- Declarations ----
 Dim ws As Worksheet, masterWs As Worksheet
@@ -869,14 +884,14 @@ If fastRescue.count > 0 Then
 Dim rescueResp As Long
 rescueResp = TopMostMsgBox( _
 fastRescue.count & " search(es) didn't get a clean results page in " & modeName(m_searchMode) & _
-" mode (Google's 'Verifying your request' page, a CAPTCHA, or Google's privacy page) " & _
-"and were saved with a '" & _
+" mode (Google's 'Verifying your request' page, its 'I'm not a robot' check, a page " & _
+"with few or no results, or Google's privacy page) and were saved with a '" & _
 CAPTCHA_FLAG_SUFFIX & "' or '" & CONSENT_FLAG_SUFFIX & "' tag." & vbCrLf & vbCrLf & _
 "Re-run just those " & fastRescue.count & " now in VISIBLE mode?" & vbCrLf & vbCrLf & _
 "Browser windows will open - keep your hands off the mouse and keyboard. If Google " & _
-"shows 'Verifying your request', the tool stops and asks you to click its Continue " & _
-"button. Ones that succeed are saved under the normal name and their flagged files " & _
-"are deleted.", _
+"shows a check, the tool stops and asks you to clear it (click Continue, or tick " & _
+"'I'm not a robot'). Ones that succeed are saved under the normal name and their " & _
+"flagged files are deleted.", _
 "Finish Blocked Searches?", MB_YESNO Or MB_ICONQUESTION Or MB_TOPMOST)
 
 If rescueResp = IDYES Then
@@ -955,8 +970,9 @@ If Dir(swSave) <> "" Then
 ' for (v4.2) - worked out first, so an error can't land in a branch.
 swConsent = False
 swConsent = PdfIsConsentPage(swSave)
-If FileLen(swSave) < CAPTCHA_SIZE_HINT Then
-' Small/blocked page left under a clean name -> flag it.
+If FileLen(swSave) < CAPTCHA_SIZE_HINT And Not SmallResultAccepted(swSave) Then
+' Small/blocked page left under a clean name -> flag it (unless the
+' analyst kept it as the result in Visible mode this run, v4.4).
 If Dir(swFlag) <> "" Then Kill swFlag   ' replace any stale flag file
 Name swSave As swFlag
 swept = swept + 1
@@ -1157,13 +1173,14 @@ Set consentLeft = ConsentFlaggedSearches(allTasks)
 
 If m_captchaFlaggedCount - consentLeft.count > 0 Then
 summary = summary & vbCrLf & vbCrLf & _
-"Heads up: " & (m_captchaFlaggedCount - consentLeft.count) & " search(es) kept getting a Google " & _
-"block page instead of results - most likely its 'Verifying your request' page, which " & _
-"needs a person to click Continue, or a CAPTCHA - even after repeated retries. Those are " & _
-"saved with a '" & CAPTCHA_FLAG_SUFFIX & _
+"Heads up: " & (m_captchaFlaggedCount - consentLeft.count) & " search(es) kept getting a small " & _
+"page instead of full results, even after repeated retries - Google's 'Verifying your " & _
+"request' page (it needs a person to click Continue), its 'I'm not a robot' check, or a " & _
+"search that found little. Those are saved with a '" & CAPTCHA_FLAG_SUFFIX & _
 "' suffix instead of the normal filename so they can't be mistaken for a clean result. " & _
 "To finish them, run the case again in Visible mode and re-run only the failed searches: " & _
-"the tool stops on that page and asks you to click Continue."
+"the tool stops on each one and asks you to clear the check, or to keep the page if " & _
+"Google found little."
 End If
 
 If consentLeft.count > 0 Then
@@ -1943,8 +1960,8 @@ Dim resp As Long
 resp = TopMostMsgBox( _
 "This case already has " & goodCount & " good result(s) saved from a " & _
 "previous run, and " & pendingCount & " that are missing or were " & _
-"blocked (Google's 'Verifying your request' page, a CAPTCHA, or Google's " & _
-"privacy page)." & vbCrLf & vbCrLf & _
+"blocked (Google's 'Verifying your request' page, a CAPTCHA, a search that " & _
+"found little, or Google's privacy page)." & vbCrLf & vbCrLf & _
 "YES = re-run ONLY the " & pendingCount & " missing/failed search(es)." & vbCrLf & _
 "   Recommended - far fewer requests, so much less likely to trip" & vbCrLf & _
 "   the block again. Existing good results are left untouched." & vbCrLf & vbCrLf & _
@@ -1985,7 +2002,9 @@ Dim savePath As String
 savePath = CStr(task(1))
 
 If Dir(savePath) = "" Then GoTo NotGood
-If FileLen(savePath) < CAPTCHA_SIZE_HINT Then GoTo NotGood
+' A small page isn't a result - unless the analyst kept it as one in Visible
+' mode this run, Google having found little (v4.4).
+If FileLen(savePath) < CAPTCHA_SIZE_HINT And Not SmallResultAccepted(savePath) Then GoTo NotGood
 ' Google's privacy page is about as big as a results page (v4.2).
 If PdfIsConsentPage(savePath) Then GoTo NotGood
 
@@ -2557,22 +2576,28 @@ If IsCaptchaContent(qry(i), pg(i), wk(i), wsh) Then
 ' should stop launching entirely, not just delay this one.
 RegisterCaptchaHit
 
+' Is it Google's "I'm not a robot" page (v4.4)? Read from the PDF's title:
+' only that page opens the solve windows. Every other small page opened
+' them for nothing - the analyst found no check in them - and is retried as
+' before, then offered for the Visible re-run at the end of the run.
+Dim robotPage As Boolean
+robotPage = PdfIsRobotCheck(pth(i))
+
 ' Human-solve: flag that the analyst should solve a CAPTCHA. The
 ' dispatch loop picks this up at the next cycle boundary. Cooldown
 ' stops it re-prompting while a just-solved profile settles. We only
 ' arm once this task has already been retried HUMAN_SOLVE_RETRY_THRESHOLD
 ' times and is STILL blocked - a first-hit CAPTCHA that clears on retry
 ' never opens the disruptive visible window.
-If CAPTCHA_HUMAN_SOLVE_ENABLED And Not m_humanSolvePending _
-And retriesUsed(i) >= HUMAN_SOLVE_RETRY_THRESHOLD Then
+If CAPTCHA_HUMAN_SOLVE_ENABLED And ROBOT_SOLVE_WINDOWS_ENABLED And robotPage _
+And Not m_humanSolvePending And retriesUsed(i) >= HUMAN_SOLVE_RETRY_THRESHOLD Then
 If DateDiff("s", m_lastHumanSolve, Now) > HUMAN_SOLVE_COOLDOWN_SEC Then
 m_humanSolvePending = True
-' The solve windows open this search (v4.3): Google's "Verifying your
-' request" page shows on the searches, and may not on a plain one.
+' The solve windows open this search (v4.3), on the profile Google
+' stopped, so the check shows in them.
 m_solveURL = SearchURL(qry(i), pg(i))
 LogStep "  HUMAN-SOLVE armed after " & retriesUsed(i) & " retr(ies) (" & _
-IIf(CAPTCHA_CONTENT_DETECT_ENABLED, "content-confirmed", "size-based") & _
-" CAPTCHA, PDF " & sz & "B)"
+"Google's 'I'm not a robot' page, by its title; PDF " & sz & "B)"
 End If
 End If
 
@@ -2606,7 +2631,8 @@ End If
 nextLaunchT(i) = DateAdd("s", CDbl(backoffSec), Now)
 
 LogStep "  TASK retry [" & i & "/" & n & "] CAPTCHA-size " & sz & _
-"B - requeued (attempt " & (retriesUsed(i) + 1) & "/" & (maxRetries + 1) & _
+"B" & IIf(robotPage, " ('I'm not a robot' page)", " (no robot check, by its title)") & _
+" - requeued (attempt " & (retriesUsed(i) + 1) & "/" & (maxRetries + 1) & _
 "), backing off " & Format(backoffSec, "0.0") & "s before relaunch"
 Else
 ' Out of attempts. Very likely a persistent block (it
@@ -2642,7 +2668,8 @@ m_captchaFlaggedCount = m_captchaFlaggedCount + 1
 
 LogStep "  TASK CAPTCHA-EXHAUSTED [" & i & "/" & n & "] w" & wk(i) & _
 " after " & (retriesUsed(i) + 1) & " attempt(s), last size=" & sz & _
-"B - flagged as '" & flagPath & "' (NOT counted as success) - [" & _
+"B" & IIf(robotPage, " ('I'm not a robot' page)", "") & _
+" - flagged as '" & flagPath & "' (NOT counted as success) - [" & _
 lbl(i) & "] " & dsc(i)
 End If
 GoTo ContinuePollingTask
@@ -2972,9 +2999,9 @@ Next i
 ' the challenge (if any) is shown for the analyst. No ucbcb on this URL:
 ' these windows are where Google's privacy page SHOULD show, so it is
 ' accepted and kept in the profile.
-' v4.3: for a CAPTCHA-size block, the blocked search itself instead -
-' Google's "Verifying your request" page shows on the searches and may not
-' on a plain one, and then the analyst never sees it to click Continue.
+' v4.3: for "I'm not a robot" (v4.4: the one CAPTCHA-size page that opens
+' these windows), the blocked search itself instead, on the profile Google
+' stopped, so the check shows there.
 Dim forConsent As Boolean
 forConsent = m_solveForConsent
 m_solveForConsent = False
@@ -3010,20 +3037,20 @@ solveLead = "Google is showing its privacy page ('Before you continue to Google'
 "to the searches, in place of the results."
 Application.StatusBar = "OSINT: accept Google's privacy page in the browser window(s), close them, then click OK"
 Else
-solveTitle = "Clear Google's Check"
-solveLead = "Google is holding the searches back with a check: its 'Verifying your " & _
-"request' page, or an 'I'm not a robot' CAPTCHA."
-Application.StatusBar = "OSINT: clear Google's check in the browser window(s), close them, then click OK"
+solveTitle = "Google's 'I'm not a robot' Check"
+solveLead = "Google is stopping the searches with its 'I'm not a robot' check."
+Application.StatusBar = "OSINT: tick 'I'm not a robot' in the browser window(s), close them, then click OK"
 End If
 Dim solveMsg As String, askLinks As Boolean
 solveMsg = solveLead & vbCrLf & vbCrLf & _
 MAX_PARALLEL & " browser window(s) just opened. In EACH one:" & vbCrLf & _
-"  1. If Google's privacy page shows, accept it." & vbCrLf & _
-"  2. If Google shows 'Verifying your request', wait for the Continue button " & _
+"  1. If 'I'm not a robot' shows, tick it and complete the check." & vbCrLf & _
+"  2. If Google's privacy page shows, accept it." & vbCrLf & _
+"  3. If Google shows 'Verifying your request', wait for the Continue button " & _
 "to turn blue, then click it. Don't refresh the page." & vbCrLf & _
-"  3. Complete any 'I'm not a robot' check." & vbCrLf & _
 "  4. Let the results page load, then CLOSE the window - closing it is " & _
-"what saves this for the searches."
+"what saves this for the searches." & vbCrLf & _
+"A window that goes straight to Google results needs nothing - just close it."
 ' Opened for link matches alone, before anything this run showed that the
 ' links mark the privacy page: the analyst's answer settles it for the
 ' rest of the run (v4.2). Yes is the default button.
@@ -3078,10 +3105,10 @@ On Error GoTo 0
 End Sub
 
 ' One line on how the headless searches did since the last solve window
-' (v4.3) - counts only, no names - so the debug log shows whether clicking
-' Continue on Google's "Verifying your request" page (or solving a CAPTCHA)
-' in a solve window carries over to the searches. Logged before the next
-' solve and at the end of the batch.
+' (v4.3) - counts only, no names - so the debug log shows whether a check
+' cleared in a solve window ("I'm not a robot", or the privacy page) carries
+' over to the searches. Logged before the next solve and at the end of the
+' batch.
 Private Sub LogPostSolveTally(ByVal where As String)
 If Not m_postSolveOn Then Exit Sub
 LogStep where & ": since the last solve window, " & m_postSolveSmall & " of " & _
@@ -3686,6 +3713,24 @@ HexValue = HexValue * 16 + c
 Next k
 End Function
 
+' True when a saved PDF is Google's "I'm not a robot" page - its "unusual
+' traffic" CAPTCHA (v4.4). That page is titled with the address of the
+' search it stopped ("https://www.google.com/search?q=..."); a results page
+' - and the "Verifying your request" page, which sits in the results page -
+' is titled with the search itself. Read from the file alone, no Edge
+' launch; only the start of the title is tested (it holds the search, so it
+' is never logged). If Google titles the page some other way, it only means
+' no solve windows: the search is still retried and offered for the Visible
+' re-run at the end of the run.
+Private Function PdfIsRobotCheck(ByVal pdfPath As String) As Boolean
+Dim b() As Byte, low As String
+If Not ReadFileBytes(pdfPath, b) Then Exit Function
+low = LCase$(Trim$(PdfTitleOf(b)))
+If Left$(low, 4) <> "http" Then Exit Function
+If InStr(low, "google.") = 0 Then Exit Function
+PdfIsRobotCheck = (InStr(low, "/search") > 0 Or InStr(low, "/sorry") > 0)
+End Function
+
 ' True if a saved PDF is Google's privacy page rather than results.
 Private Function PdfIsConsentPage(ByVal pdfPath As String) As Boolean
 Dim ev As String, titleHit As Boolean
@@ -4055,7 +4100,7 @@ Dim waitCounter As Long, retryPrint As Long, saveAttempts As Long
 Dim isFileReady As Boolean, saveWindowReady As Boolean
 Dim fileSizeCheck As Long
 Dim retryResponse As VbMsgBoxResult
-Dim askedCheck As Boolean, lastLen As Long, sameReads As Long
+Dim askedCheck As Boolean, lastLen As Long, sameReads As Long, clearedCheck As Boolean
 #If VBA7 Then
 Dim hwndDialog As LongPtr, hEdge As LongPtr
 #Else
@@ -4069,7 +4114,11 @@ baseURL = SearchURL(query, PageNum)
 StartSearch:
 On Error Resume Next
 If Dir(savePath) <> "" Then Kill savePath
+' A new page for this search: a "keep it" for the old one goes (v4.4).
+If Not m_smallAccepted Is Nothing Then m_smallAccepted.Remove LCase$(savePath)
 On Error GoTo FuncFail
+askedCheck = False
+clearedCheck = False
 
 edgeArgs = BuildEdgeArgs(baseURL)
 ShellExecute 0, "open", "msedge.exe", edgeArgs, "", 3
@@ -4276,6 +4325,7 @@ If Dir(savePath) = "" Then
 LogStep "  VISIBLE: analyst cleared the check - saving the page again"
 isFileReady = False
 retryPrint = 0
+clearedCheck = True
 GoTo AttemptPrint
 End If
 LogStep "  VISIBLE: the small page couldn't be removed to save it again - left as it is"
@@ -4285,6 +4335,18 @@ Case Else
 m_visibleCheckDeclined = True
 LogStep "  VISIBLE: analyst skipped this search - left flagged, no more asks this run"
 End Select
+ElseIf fileSizeCheck < CAPTCHA_SIZE_HINT And clearedCheck Then
+' Saved again after the analyst's Yes and still small (v4.4): Google found
+' little or nothing for this search, or a check is still showing. The
+' analyst says which; kept, it counts as this search's result this run.
+If hEdge <> 0 Then ForceForeground hEdge
+If ConfirmSmallResult() Then
+KeepSmallResult savePath
+LogStep "  VISIBLE: analyst kept a small page (" & fileSizeCheck & "B) as the result - " & _
+"Google found little"
+Else
+LogStep "  VISIBLE: analyst said a check is still showing - left flagged"
+End If
 End If
 PrintSearchToPDF_Interactive = True
 SmartWait t(0.5)
@@ -4336,21 +4398,59 @@ If hB <> 0 Then ForceForeground hB
 End If
 SmartWait 0.5, True
 On Error GoTo 0
-msg = "Google is showing a check in place of the results - most likely its " & _
-"'Verifying your request' page with a Continue button. Google wants a person " & _
-"to click it, so the tool doesn't." & vbCrLf & vbCrLf & _
+msg = "The page saved for this search is small: Google is showing a check in place " & _
+"of the results - its 'Verifying your request' page or its 'I'm not a robot' box - " & _
+"or it found very little. Google wants a person to clear its checks, so the tool " & _
+"doesn't." & vbCrLf & vbCrLf & _
 "You can use the mouse for this one step. In the Edge window:" & vbCrLf & _
-"  1. Wait for the Continue button to turn blue, then click it. Don't refresh " & _
-"the page." & vbCrLf & _
-"  2. Complete any other check Google shows ('I'm not a robot')." & vbCrLf & _
-"  3. Let the results load." & vbCrLf & vbCrLf & _
-"Yes - the results are showing: save the page again." & vbCrLf & _
+"  - 'Verifying your request': wait for the Continue button to turn blue, then " & _
+"click it. Don't refresh the page." & vbCrLf & _
+"  - 'I'm not a robot': tick it and complete the check." & vbCrLf & _
+"  - Then let the results load." & vbCrLf & vbCrLf & _
+"Yes - the results are showing (even if Google found nothing): save the page " & _
+"again." & vbCrLf & _
 "No - skip this search (it stays flagged)." & vbCrLf & _
 "Cancel - skip it, and don't ask again this run." & vbCrLf & vbCrLf & _
 "(Drag this box aside if it covers the page.)"
 Beep
-AskAnalystToClearCheck = MessageBoxW(0, StrPtr(msg), StrPtr("Click Continue on Google's Page"), _
+AskAnalystToClearCheck = MessageBoxW(0, StrPtr(msg), StrPtr("Clear Google's Check"), _
 MB_YESNOCANCEL Or MB_ICONWARNING Or MB_TOPMOST Or MB_SETFOREGROUND Or MB_SYSTEMMODAL)
+End Function
+
+' Asked when the page saved again after the analyst's Yes is still small
+' (v4.4): Google's results for a search that found little, or a check page
+' still showing? True = keep it as the result. No is the default button, so
+' a stray Enter doesn't keep a check page.
+Private Function ConfirmSmallResult() As Boolean
+Dim msg As String
+msg = "The page saved again is still small - about the size of Google's check pages." & _
+vbCrLf & vbCrLf & _
+"Is it Google's results for this search - 'did not match any documents', or only a " & _
+"few results - and NOT 'Verifying your request' or 'I'm not a robot'?" & vbCrLf & vbCrLf & _
+"Yes - it's the results: keep it as this search's result." & vbCrLf & _
+"No - a check is still showing: leave it flagged."
+Beep
+ConfirmSmallResult = (MessageBoxW(0, StrPtr(msg), StrPtr("Keep This Page?"), _
+MB_YESNO Or MB_DEFBUTTON2 Or MB_ICONQUESTION Or MB_TOPMOST Or MB_SETFOREGROUND Or _
+MB_SYSTEMMODAL) = IDYES)
+End Function
+
+' The analyst's "keep it" for a small page, this run only (v4.4).
+Private Sub KeepSmallResult(ByVal savePath As String)
+On Error Resume Next
+If m_smallAccepted Is Nothing Then Set m_smallAccepted = New Collection
+m_smallAccepted.Remove LCase$(savePath)
+m_smallAccepted.Add LCase$(savePath), LCase$(savePath)
+End Sub
+
+' True when the analyst kept this small page as the result this run (v4.4).
+Private Function SmallResultAccepted(ByVal savePath As String) As Boolean
+Dim v As Variant
+On Error GoTo NotKept
+If m_smallAccepted Is Nothing Then Exit Function
+v = m_smallAccepted(LCase$(savePath))
+SmallResultAccepted = True
+NotKept:
 End Function
 
 ' ---- Window / SendKeys helpers (interactive fallback only) ----
