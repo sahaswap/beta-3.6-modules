@@ -79,6 +79,7 @@ Private Declare PtrSafe Function GlobalFree Lib "kernel32" (ByVal hMem As LongPt
 Private Declare PtrSafe Function lstrlenW Lib "kernel32" (ByVal lpString As LongPtr) As Long
 Private Declare PtrSafe Sub MoveMemory Lib "kernel32" Alias "RtlMoveMemory" _
 (ByVal dest As LongPtr, ByVal src As LongPtr, ByVal bytes As LongPtr)
+Private Declare PtrSafe Sub Sleep Lib "kernel32" (ByVal dwMilliseconds As Long)
 #Else
 Private Declare Function ShellExecute Lib "shell32.dll" Alias "ShellExecuteA" _
 (ByVal hwnd As Long, ByVal lpOperation As String, ByVal lpFile As String, _
@@ -127,6 +128,7 @@ Private Declare Function GlobalFree Lib "kernel32" (ByVal hMem As Long) As Long
 Private Declare Function lstrlenW Lib "kernel32" (ByVal lpString As Long) As Long
 Private Declare Sub MoveMemory Lib "kernel32" Alias "RtlMoveMemory" _
 (ByVal dest As Long, ByVal src As Long, ByVal bytes As Long)
+Private Declare Sub Sleep Lib "kernel32" (ByVal dwMilliseconds As Long)
 #End If
 
 ' Win32 MessageBox flags used by TopMostMsgBox.
@@ -157,7 +159,7 @@ Private Const WM_CLOSE As Long = &H10
 ' Anything below CAPTCHA_SIZE_HINT is suspiciously small and flagged
 ' for a retry, since Google's interstitial/CAPTCHA pages tend to
 ' render tiny compared to a normal 100-result SERP.
-Private Const TOOL_VERSION As String = "3.5"
+Private Const TOOL_VERSION As String = "3.6.1"
 Private Const MIN_PDF_SIZE_BYTES As Long = 5120
 
 ' Pages of Google results saved for each OSDD search other than Negative
@@ -200,8 +202,11 @@ Private Const OSDD_CUST_ROW As Long = 14
 ' LOW-MARGIN ACCEPT log line below is what will show that happening -
 ' watch for accepted PDFs just above 100 KB.
 '
-' Content detection (below) is OFF, so size is the only test. A genuine
-' results page smaller than this will be flagged as a CAPTCHA.
+' Size is the test. A genuine results page smaller than this - a search
+' that found little - is taken as blocked too: retried, then flagged, and
+' the Visible re-run lets the analyst keep it (v4.4). Google's "I'm not a
+' robot" page is told from the other small pages by its title
+' (PdfIsRobotCheck).
 Private Const CAPTCHA_SIZE_HINT As Long = 102400      ' 100 KB as Explorer counts it
 
 ' Drift early-warning. An ACCEPTED PDF below this size is logged as
@@ -217,28 +222,10 @@ Private Const CAPTCHA_SIZE_HINT As Long = 102400      ' 100 KB as Explorer count
 ' cannot be mistaken for the setting that matters.)
 Private Const CAPTCHA_WATCH_BYTES As Long = 140000
 
-' ---- Content-based CAPTCHA confirmation (v4.1) ----
-' Size alone can't tell a 73 KB CAPTCHA page from a 73 KB small-but-
-' valid results page. When a PDF comes back under CAPTCHA_SIZE_HINT,
-' we now do a quick headless --dump-dom of the same query and READ
-' the page: real CAPTCHA pages carry CAPTCHA markers ("unusual
-' traffic", "/sorry/", "recaptcha"...), valid pages carry results
-' markers ("result-stats", id="search"...). Only a content-confirmed
-' CAPTCHA is retried / flagged / opens the solve window; a confirmed
-' results page is accepted even if small. Safety-first: if the DOM
-' can't be read (timeout/error), we DEFAULT to treating it as a
-' CAPTCHA, so a real block is never mistaken for a clean result.
-' Flip to False to fall back to pure size-based behaviour.
-'
-' DISABLED (Aug 2026): the --dump-dom probe launches an EXTRA headless
-' Edge process per small PDF, and every Edge launch from Excel trips the
-' VDI's "blocked by your administrator" ASR popup. Turning the probe off
-' removes those extra launches. Trade-off: without content confirmation
-' we fall back to pure size (any sub-CAPTCHA_SIZE_HINT PDF is treated as
-' a CAPTCHA), so small-but-valid results pages can be flagged / trigger
-' the human-solve window again. Tune CAPTCHA_SIZE_HINT if that gets noisy.
-Private Const CAPTCHA_CONTENT_DETECT_ENABLED As Boolean = False
-Private Const CAPTCHA_DETECT_TIMEOUT_SEC As Single = 12
+' (Content detection - a --dump-dom probe of each small page, v4.1 - was
+' removed in v4.5. It had been off since Aug 2026: it launched an extra
+' headless Edge per small PDF, and every Edge launch from Excel trips the
+' VDI's "blocked by your administrator" ASR popup.)
 
 Private USE_HEADLESS As Boolean
 Private Const TIMING_PROFILE As String = "FAST"         ' FAST | NORMAL | SLOW
@@ -282,7 +269,6 @@ Private Const POLL_INTERVAL_SEC As Single = 0.3         ' how often we check for
 ' sooner instead of waiting out the old 35s.
 Private Const TASK_TIMEOUT_SEC As Long = 20             ' kill a task that is clearly stuck
 Private Const RETRY_TIMEOUT_SEC As Long = 30            ' give retries a little more rope
-Private Const RETRY_COOLDOWN_SEC As Single = 5          ' unused since v2.5.10 (inline retries)
 
 ' CAPTCHA-specific retry tuning. A CAPTCHA/interstitial page is
 ' almost always much smaller than a real 100-result SERP, so a task
@@ -293,6 +279,14 @@ Private Const RETRY_COOLDOWN_SEC As Single = 5          ' unused since v2.5.10 (
 ' of quietly being counted as a clean result.
 Private Const CAPTCHA_MAX_ATTEMPTS_MAIN As Long = 8     ' total tries in the main pass
 Private Const CAPTCHA_MAX_ATTEMPTS_RESCUE As Long = 3   ' extra tries in the rescue pass
+' A small page that ISN'T Google's "I'm not a robot" page, by its title
+' (v4.5) - "Verifying your request", a search that found little - comes back
+' the same on every retry, so it gets this many retries (3 tries in all),
+' is left out of the rescue pass and doesn't count toward the circuit-
+' breaker. The Visible re-run at the end of the run picks it up. The robot
+' page keeps CAPTCHA_MAX_ATTEMPTS_MAIN / _RESCUE, the backoff, the
+' circuit-breaker and the solve windows.
+Private Const SMALL_PAGE_RETRIES As Long = 2
 Private Const CAPTCHA_BACKOFF_BASE_SEC As Single = 5    ' first retry waits ~5s
 Private Const CAPTCHA_BACKOFF_MAX_SEC As Single = 45    ' backoff never grows past this
 Private Const CAPTCHA_FLAG_SUFFIX As String = "_CAPTCHA_UNRESOLVED"
@@ -401,20 +395,19 @@ Private Const CONSENT_SKIP_PARAM_ENABLED As Boolean = True
 ' cookies. Waited for at most this long, then the old one is ended.
 Private Const PROFILE_RELEASE_WAIT_SEC As Long = 4
 
-' Cookie warm-up: before the real headless batch, briefly open each
-' worker's Edge profile VISIBLY against a plain google.com homepage
-' (not a search) so it picks up real session cookies (NID, consent,
-' etc.) from a genuine browser context instead of showing up to the
-' headless requests with a bare, cookie-less profile. This is a
-' mitigation, not a guarantee - it stacks with the CAPTCHA backoff
-' logic above, it doesn't replace it. Flip to False to disable
-' without touching the rest of the code.
+' Cookie warm-up: before the real headless batch, each worker's Edge
+' profile prints a plain google.com homepage (not a search), headless, so
+' it picks up Google's session cookies (NID, consent, etc.) instead of
+' showing up to the headless searches with a bare, cookie-less profile.
+' This is a mitigation, not a guarantee - it stacks with the CAPTCHA
+' backoff logic above, it doesn't replace it. False = a blank page instead
+' (the profile is still made ready, without visiting Google).
 Private Const WARM_PROFILE_COOKIES_ENABLED As Boolean = True
-Private Const WARM_COOKIE_SECONDS As Long = 8
-' The warm-up page is also checked for Google's privacy page (v4.2):
-' after WARM_COOKIE_SECONDS, its PDF gets up to this long in all to
-' finish; a page not there by then just isn't checked.
-Private Const WARM_CHECK_MAX_SEC As Long = 15
+' v4.5: the warm-up starts at the prompt, and the first search waits until
+' each page is printed and its Edge has closed - at most this long from the
+' start (it was a fixed 8 seconds, then up to 15 in all). The page is also
+' checked for Google's privacy page (v4.2); one not there by then isn't.
+Private Const WARM_CHECK_MAX_SEC As Long = 20
 
 ' Random inter-launch delay: after a worker finishes one search, it
 ' waits a random few seconds before grabbing its next one instead of
@@ -432,14 +425,12 @@ Private Const WARM_CHECK_MAX_SEC As Long = 15
 ' bursty request pattern. If Fast is getting blocked too often,
 ' that's the signal to run Optimised rather than to widen Fast.
 Private Const RANDOM_LAUNCH_DELAY_ENABLED As Boolean = True
-' v3.9: Fast is now stripped for raw speed - ZERO jitter, and all
-' the anti-CAPTCHA barricades (circuit-breaker, cookie warm-up,
-' retry backoff) are turned OFF for it (see m_protectionsOn). It
-' fires searches back-to-back with nothing in the way - fastest
-' possible, highest CAPTCHA risk. Optimised inherits what Fast used
-' to be: a modest 2-6s jitter WITH all the protections on. Use
-' Optimised when the IP is getting challenged; use Fast when it
-' isn't and you just want speed.
+' v3.9: Fast is stripped for speed - the circuit-breaker and the retry
+' backoff are OFF for it (see m_protectionsOn); the cookie warm-up runs in
+' every headless mode (it also checks for Google's privacy page). Fastest,
+' highest CAPTCHA risk. Optimised is a 2-6s gap WITH the protections on.
+' Use Optimised when the IP is getting challenged; use Fast when it isn't
+' and you just want speed.
 ' Fast was 0-0 (zero jitter). That fired launches back-to-back, which on a
 ' 2-vCPU VDI let Edge child processes pile up faster than they self-exit,
 ' starving the CPU and causing "NO FILE EVER" launch hangs (each costing a
@@ -465,9 +456,9 @@ Private m_launchDelayMinSec As Single
 Private m_launchDelayMaxSec As Single
 
 ' v3.9 master toggle for the anti-CAPTCHA barricades, set per mode by
-' ApplySearchMode. True (Optimised/Visible) = circuit-breaker,
-' cookie warm-up and retry backoff all active. False (Fast) = all of
-' them stripped out for maximum speed.
+' ApplySearchMode. True (Optimised/Visible) = circuit-breaker and retry
+' backoff active. False (Fast) = both off, for speed. (The cookie warm-up
+' runs in every headless mode.)
 Private m_protectionsOn As Boolean
 
 ' Leave the drive alone if it is running out of space.
@@ -570,6 +561,23 @@ Private m_visibleCheckDeclined As Boolean
 ' found little or nothing for the search. Keyed by lower-case path, this
 ' run only; TaskHasGoodResult and the final sweep take them as results.
 Private m_smallAccepted As Collection
+' Searches flagged this run as a small page that isn't the robot page
+' (v4.5), by lower-case path: the rescue pass leaves them for the Visible
+' re-run.
+Private m_smallFlagged As Collection
+
+' The Edge warm-up (v4.5, see PrewarmEdgeProfiles):
+'   m_warmStarted - started this run and not finished yet
+'   m_warmStartT  - when it started (a Timer value)
+'   m_warmFired   - the worker profiles it started on
+'   m_warmGoogle  - it prints Google's homepage (False: a blank page)
+Private m_warmStarted As Boolean
+Private m_warmStartT As Single
+Private m_warmFired(0 To MAX_PARALLEL - 1) As Boolean
+Private m_warmGoogle As Boolean
+
+' The Edge to launch, looked up once per run (v4.5).
+Private m_edgePath As String
 
 ' The ECM import watcher (EcmWatchTick): when its next check is due, and
 ' whether an import is running.
@@ -614,6 +622,10 @@ m_postSolveDone = 0
 m_postSolveSmall = 0
 m_visibleCheckDeclined = False
 Set m_smallAccepted = New Collection
+' The Edge warm-up and the Edge path (v4.5).
+m_warmStarted = False
+Erase m_warmFired
+m_edgePath = ""
 
 ' ---- Declarations ----
 Dim ws As Worksheet, masterWs As Worksheet
@@ -747,16 +759,14 @@ LogStep "STEP 2: before AutoPrewarmDNS"
 AutoPrewarmDNS
 LogStep "STEP 2: after AutoPrewarmDNS"
 
-' Profile pre-warm: launch a tiny headless Edge against each
-' worker's user-data-dir so the profile is populated and any
-' first-run cost is paid while the analyst is still answering
-' prompts. Fire-and-forget; DrainPrewarmAndCleanup picks up the
-' pieces just before the real dispatch begins.
+' Edge warm-up (v4.5): each worker profile prints Google's homepage,
+' headless, while the analyst is still answering prompts - cookies, first-
+' run cost and the privacy-page check (see PrewarmEdgeProfiles);
+' WarmEdgeProfileCookies finishes it just before the first search.
 ' Worker windows left open (the Profile Warm-Up ones, say) are closed
 ' normally first, so the privacy page accepted in them is saved to the
-' profile instead of being lost when the prewarm below ends them by
-' force. Then log the Edge policies that decide whether cookies are kept
-' at all.
+' profile instead of being lost when they're ended by force. Then log the
+' Edge policies that decide whether cookies are kept at all.
 If USE_HEADLESS Then
 CloseWorkerBrowsers 15, 3, "START"
 LogEdgeCookiePolicies
@@ -952,9 +962,9 @@ End If
 
 ' -------- Final CAPTCHA-size safety sweep --------
 ' Guarantee, no matter what: a CAPTCHA-size PDF is never left sitting
-' under a clean name. Whatever route produced it - a content-detect
-' false-accept, a rescue that cleared the flag, anything - any expected
-' output still under CAPTCHA_SIZE_HINT gets the _CAPTCHA_UNRESOLVED
+' under a clean name. Whatever route produced it - a rescue that cleared
+' the flag, anything - any expected output still under CAPTCHA_SIZE_HINT
+' (and not kept by the analyst in Visible mode) gets the _CAPTCHA_UNRESOLVED
 ' suffix here, so a 71 KB block page can't pass as a real result.
 If Not allTasks Is Nothing Then
 Dim swT As Long, swTask As Variant, swSave As String, swFlag As String, swept As Long, unflagged As Long
@@ -1258,6 +1268,7 @@ On Error GoTo 0
 CleanExit:
 On Error Resume Next
 AutoRestoreRuntime
+ClearEdgeWarmUp     ' a warm-up the run stopped before finishing (v4.5)
 Application.StatusBar = False
 On Error GoTo 0
 
@@ -1464,6 +1475,7 @@ End Sub
 ' fighting Edge for the 2 vCPUs. Remembers the PIDs we actually
 ' managed to change, so RestoreBackgroundApps can put them back.
 ' Uses WMI, which is usable on locked-down VDIs without admin.
+' v4.5: one WMI query for all of them (it was one per name).
 Private Sub TuneBackgroundApps()
 If Not TUNE_BACKGROUND_PRIORITIES Then Exit Sub
 
@@ -1474,41 +1486,46 @@ Dim wmi As Object
 Set wmi = GetObject("winmgmts:\\.\root\cimv2")
 If wmi Is Nothing Then Exit Sub
 
-' Process names we want to de-prioritise. Upper/lower case
-' matches what Task Manager / WMI actually report.
-Dim targets As Variant
-targets = Array( _
-"Teams.exe", "ms-teams.exe", "msteams.exe", _
-"msedgewebview2.exe", _
-"OUTLOOK.EXE", _
-"OneDrive.exe")
-
 Const PRIORITY_BELOW_NORMAL As Long = 16384
-Dim target As Variant
 Dim procs As Object, p As Object
 Dim lowered As Long
 
-For Each target In targets
-Set procs = wmi.ExecQuery( _
-"SELECT ProcessId FROM Win32_Process WHERE Name = '" & _
-Replace(CStr(target), "'", "''") & "'")
+Set procs = wmi.ExecQuery("SELECT ProcessId FROM Win32_Process WHERE " & BackgroundAppFilter())
 If Not procs Is Nothing Then
 For Each p In procs
 If p.SetPriority(PRIORITY_BELOW_NORMAL) = 0 Then
-m_tunedPids.Add CLng(p.ProcessId)
+m_tunedPids.Add CLng(p.ProcessId), CStr(p.ProcessId)
 lowered = lowered + 1
 End If
 Next p
 End If
-Next target
 
 If lowered > 0 Then
 LogStep "BG TUNE: lowered " & lowered & " background process(es) to BelowNormal"
 End If
 End Sub
 
+' The WMI filter for the processes TuneBackgroundApps de-prioritises.
+' Upper/lower case matches what Task Manager / WMI actually report (WQL
+' compares the names without regard to case anyway).
+Private Function BackgroundAppFilter() As String
+Dim targets As Variant, target As Variant, f As String
+targets = Array( _
+"Teams.exe", "ms-teams.exe", "msteams.exe", _
+"msedgewebview2.exe", _
+"OUTLOOK.EXE", _
+"OneDrive.exe")
+For Each target In targets
+If Len(f) > 0 Then f = f & " OR "
+f = f & "Name = '" & Replace(CStr(target), "'", "''") & "'"
+Next target
+BackgroundAppFilter = f
+End Function
+
 ' Lifts every PID we tuned back to Normal. Processes that have
-' exited in the meantime are just ignored.
+' exited in the meantime are just ignored. v4.5: one WMI query, by the
+' same names (it was one per process); only the PIDs we lowered are
+' touched.
 Private Sub RestoreBackgroundApps()
 If m_tunedPids Is Nothing Then Exit Sub
 If m_tunedPids.count = 0 Then
@@ -1526,21 +1543,22 @@ Exit Sub
 End If
 
 Const PRIORITY_NORMAL As Long = 32
-Dim pid As Variant
-Dim procs As Object, p As Object
+Dim procs As Object, p As Object, v As Variant
 Dim restored As Long
 
-For Each pid In m_tunedPids
-Set procs = wmi.ExecQuery( _
-"SELECT ProcessId FROM Win32_Process WHERE ProcessId = " & CLng(pid))
+Set procs = wmi.ExecQuery("SELECT ProcessId FROM Win32_Process WHERE " & BackgroundAppFilter())
 If Not procs Is Nothing Then
 For Each p In procs
+Err.Clear
+v = m_tunedPids(CStr(p.ProcessId))
+If Err.Number = 0 Then
 If p.SetPriority(PRIORITY_NORMAL) = 0 Then
 restored = restored + 1
 End If
+End If
 Next p
 End If
-Next pid
+Err.Clear
 
 LogStep "BG TUNE: restored " & restored & " background process(es) to Normal"
 Set m_tunedPids = Nothing
@@ -1561,109 +1579,44 @@ Set http = Nothing
 On Error GoTo 0
 End Sub
 
-' Pre-warms each worker's headless Edge profile by firing a tiny
-' --print-to-pdf of about:blank against every worker's user-data-dir.
-' That forces Edge to populate the first-run profile state so the
-' first real search doesn't pay the cold-start tax.
+' Edge warm-up (v4.5). Each worker profile prints Google's homepage once,
+' headless (--print-to-pdf, hidden; it exits by itself), before its first
+' search: the profile picks up Google's session cookies (NID, consent...)
+' instead of the searches being the first thing it says to Google, any
+' first-run cost is paid, and the page is checked for Google's privacy page
+' (v4.2) - a profile that hasn't accepted it gets the solve windows before
+' the first search. PrewarmEdgeProfiles starts it while the analyst reads
+' the Starting Searches box; WarmEdgeProfileCookies, just before the first
+' search, waits for it and clears up. Up to v4.4 this took two rounds of
+' Edge launches (about:blank at the prompt, then google.com) and a fixed
+' 8-second wait.
+' A hidden warm-up seeds cookies but carries less weight with Google than a
+' real window (the Profile Warm-Up button, Module6), and it can't accept the
+' privacy page - nothing clicks in it.
 Public Sub PrewarmEdgeProfiles()
 On Error Resume Next
-
 If Not USE_HEADLESS Then Exit Sub
 
 Dim wsh As Object: Set wsh = CreateObject("WScript.Shell")
 Dim FSO As Object: Set FSO = CreateObject("Scripting.FileSystemObject")
+Dim w As Long, profilePath As String, warmPdf As String, cmd As String
+Dim browserExe As String, pageURL As String, fired As Long
 
-Dim w As Long, profilePath As String, prewarmPdf As String, cmd As String
-Dim browserExe As String
-Dim fired As Long: fired = 0
+m_warmStarted = False
+Erase m_warmFired
+m_warmGoogle = WARM_PROFILE_COOKIES_ENABLED
+If m_warmGoogle Then pageURL = "https://www.google.com/?hl=en" Else pageURL = "about:blank"
+
+browserExe = GetEdgePath()
+If Len(browserExe) = 0 Then Exit Sub
+If Dir(browserExe) = "" Then Exit Sub
 
 For w = 0 To MAX_PARALLEL - 1
-' v3.7: resolved per worker, since each slot may be a different
-' browser now. Skip this slot if its exe isn't actually present.
-browserExe = GetEdgePath()
-If Len(browserExe) > 0 Then
-If Dir(browserExe) <> "" Then
-
 profilePath = GetWorkerProfilePath(w)
 If Not FSO.FolderExists(profilePath) Then FSO.CreateFolder profilePath
-
-prewarmPdf = Environ("TEMP") & "\osint_prewarm_w" & w & ".pdf"
-If Dir(prewarmPdf) <> "" Then Kill prewarmPdf
-
-' Stripped-down version of the real headless cmd: same flags
-' that touch the profile dir, none of the search-specific bits.
-cmd = """" & browserExe & """" & _
-" --headless=new" & _
-" --disable-gpu" & _
-" --user-data-dir=""" & profilePath & """" & _
-" --no-first-run" & _
-" --no-default-browser-check" & _
-" --disable-logging --log-level=3" & _
-" --disable-background-networking" & _
-" --disable-sync" & _
-" --disable-default-apps" & _
-" --disable-component-update" & _
-" --disable-client-side-phishing-detection" & _
-" --disable-extensions" & _
-" --metrics-recording-only" & _
-" --mute-audio" & _
-" --print-to-pdf=""" & prewarmPdf & """" & _
-" about:blank"
-
-wsh.Run cmd, 0, False
-fired = fired + 1
-End If
-End If
-Next w
-
-If fired > 0 Then
-LogStep "PREWARM: fired " & fired & " Edge profile warmer(s) - " & _
-"running in background while user is prompted"
-End If
-
-On Error GoTo 0
-End Sub
-
-' Warms each worker's Edge profile against a plain google.com
-' homepage so the profile picks up real session cookies (NID,
-' consent, etc.) before the headless search batch - instead of the
-' searches being the very first thing that profile says to Google.
-' It can't accept Google's privacy page (nothing clicks in it): that
-' takes the Profile Warm-Up windows, or the solve windows. But its page is
-' read for it (v4.2): a profile whose google.com shows the privacy page
-' hasn't accepted it, so the solve windows open before the first search.
-'
-' v3.9: runs HEADLESS (hidden) now, not in visible windows. It fires
-' a throwaway --print-to-pdf of google.com, which loads the page
-' (storing its cookies) and exits on its own - no windows pop up.
-' Trade-off: a hidden warm-up is less convincing than a real visible
-' one (it's another headless hit rather than a genuine browsing
-' context), so it seeds cookies but carries less anti-CAPTCHA weight.
-Public Sub WarmEdgeProfileCookies()
-On Error Resume Next
-
-Dim wsh As Object: Set wsh = CreateObject("WScript.Shell")
-Dim FSO As Object: Set FSO = CreateObject("Scripting.FileSystemObject")
-
-Dim w As Long, profilePath As String, cmd As String, warmPdf As String
-Dim browserExe As String
-Dim warmed As Long: warmed = 0
-Dim fired() As Boolean
-ReDim fired(0 To MAX_PARALLEL - 1)
-
-For w = 0 To MAX_PARALLEL - 1
-browserExe = GetEdgePath()
-If Len(browserExe) > 0 Then
-If Dir(browserExe) <> "" Then
-
-profilePath = GetWorkerProfilePath(w)
-If Not FSO.FolderExists(profilePath) Then FSO.CreateFolder profilePath
-
-warmPdf = Environ("TEMP") & "\osint_cookiewarm_w" & w & ".pdf"
+warmPdf = WarmPdfPath(w)
 If Dir(warmPdf) <> "" Then Kill warmPdf
 
-' Headless visit to google.com (not a search) - loads the page,
-' stores its cookies in the profile, self-exits after the print.
 cmd = """" & browserExe & """" & _
 " --headless=new" & _
 " --disable-gpu" & _
@@ -1675,50 +1628,86 @@ cmd = """" & browserExe & """" & _
 " --disable-extensions" & _
 " --mute-audio" & _
 " --print-to-pdf=""" & warmPdf & """" & _
-" ""https://www.google.com/?hl=en"""
+" """ & pageURL & """"
 
+Err.Clear
 wsh.Run cmd, 0, False   ' 0 = hidden (headless has no window anyway)
-warmed = warmed + 1
-fired(w) = True
-End If
+If Err.Number = 0 Then
+m_warmFired(w) = True
+fired = fired + 1
 End If
 Next w
 
-If warmed = 0 Then Exit Sub
+If fired > 0 Then
+m_warmStarted = True
+m_warmStartT = Timer
+LogStep "COOKIE WARM: started " & fired & " headless warm-up(s) (" & _
+IIf(m_warmGoogle, "Google's homepage", "a blank page - the cookie warm-up is off") & _
+") while the analyst reads the prompts"
+End If
+On Error GoTo 0
+End Sub
 
-LogStep "COOKIE WARM: fired " & warmed & " HEADLESS (hidden) warm-up(s) to pick up Google session cookies"
-Application.StatusBar = "OSINT: warming up Google session cookies..."
+' The page a worker's warm-up prints to (google.com's own - no case data).
+Private Function WarmPdfPath(ByVal w As Long) As String
+WarmPdfPath = Environ("TEMP") & "\osint_cookiewarm_w" & w & ".pdf"
+End Function
 
-' Give the page (and any cookie-setting redirects) time to fully
-' settle before we hand the profile back to the search dispatcher.
-SmartWait CSng(WARM_COOKIE_SECONDS), True
+' True while an Edge has the worker's profile open (its lockfile is there).
+Private Function ProfileLockHeld(ByVal w As Long) As Boolean
+On Error Resume Next
+ProfileLockHeld = (Len(Dir(GetWorkerProfilePath(w) & "\lockfile", vbHidden Or vbSystem)) > 0)
+End Function
 
-' v4.2: is the warm-up page Google's privacy page? Wait for the PDFs to
-' be written (a size that holds between two looks), WARM_CHECK_MAX_SEC in
-' all at most, then read them. No extra Edge launch.
-Dim lastSz() As Long, sz As Long, extraSec As Single, allReady As Boolean
-ReDim lastSz(0 To MAX_PARALLEL - 1)
+' Finishes the warm-up just before the first search: starts it now if the
+' prompt didn't, waits until each page is printed and its Edge has closed
+' by itself (Edge saves the cookies when it closes - ended by force, it
+' loses any from the last 30 seconds), WARM_CHECK_MAX_SEC from the start at
+' most; checks the pages for Google's privacy page; ends an Edge still open
+' after that (one scan for both) and drops the pages. No extra Edge launch.
+Public Sub WarmEdgeProfileCookies()
+On Error Resume Next
+If Not m_warmStarted Then
+If Not WARM_PROFILE_COOKIES_ENABLED Then Exit Sub
+PrewarmEdgeProfiles
+If Not m_warmStarted Then Exit Sub
+End If
+
+Dim w As Long, warmPdf As String, sz As Long, waitT As Single
+Dim lastSz(0 To MAX_PARALLEL - 1) As Long, ready(0 To MAX_PARALLEL - 1) As Boolean
+Dim allReady As Boolean, stuck As Long
+
+waitT = Timer
+Application.StatusBar = "OSINT: finishing the Google warm-up..."
+
+' Ready = the page is printed (a size that holds between two looks) and
+' its Edge is gone (the profile's lockfile with it).
 Do
 allReady = True
 For w = 0 To MAX_PARALLEL - 1
-If fired(w) Then
-warmPdf = Environ("TEMP") & "\osint_cookiewarm_w" & w & ".pdf"
+If m_warmFired(w) And Not ready(w) Then
+warmPdf = WarmPdfPath(w)
 sz = 0
 If Dir(warmPdf) <> "" Then sz = FileLen(warmPdf)
-If sz = 0 Or sz <> lastSz(w) Then allReady = False
+If sz > 0 And sz = lastSz(w) And Not ProfileLockHeld(w) Then
+ready(w) = True
+Else
+allReady = False
+End If
 lastSz(w) = sz
 End If
 Next w
 If allReady Then Exit Do
-If extraSec >= WARM_CHECK_MAX_SEC - WARM_COOKIE_SECONDS Then Exit Do
-SmartWait 0.5, True
-extraSec = extraSec + 0.5
+If EcmElapsed(m_warmStartT) >= WARM_CHECK_MAX_SEC Then Exit Do
+SmartWait 0.25, True
 Loop
 
+' v4.2: is the warm-up page Google's privacy page? Read from the PDF.
 Dim ev As String, evTitle As Boolean
+If m_warmGoogle Then
 For w = 0 To MAX_PARALLEL - 1
-If fired(w) Then
-warmPdf = Environ("TEMP") & "\osint_cookiewarm_w" & w & ".pdf"
+If m_warmFired(w) Then
+warmPdf = WarmPdfPath(w)
 ev = "?"
 If lastSz(w) > 0 Then ev = PdfPrivacyEvidence(warmPdf, evTitle)
 If ev = "?" Then
@@ -1740,62 +1729,42 @@ End If
 End If
 End If
 Next w
+End If
 
-' Belt-and-braces: kill any straggler that didn't self-exit, and
-' drop the throwaway warm-up PDFs.
+' An Edge still on its profile by now is ended - one scan for both - and
+' the warm-up pages are dropped.
 For w = 0 To MAX_PARALLEL - 1
-KillEdgeWorkerProcesses w
-warmPdf = Environ("TEMP") & "\osint_cookiewarm_w" & w & ".pdf"
+If m_warmFired(w) Then
+If ProfileLockHeld(w) Then stuck = stuck + 1
+End If
+Next w
+If stuck > 0 Then KillEdgeWorkerProcesses -1
+For w = 0 To MAX_PARALLEL - 1
+warmPdf = WarmPdfPath(w)
 If Dir(warmPdf) <> "" Then Kill warmPdf
 Next w
 
-LogStep "COOKIE WARM: done after " & WARM_COOKIE_SECONDS & "s (headless)"
+LogStep "COOKIE WARM: done " & Format(EcmElapsed(m_warmStartT), "0.0") & "s after it started (waited " & _
+Format(EcmElapsed(waitT), "0.0") & "s here; " & _
+IIf(stuck > 0, stuck & " Edge still open - ended", "Edge closed by itself") & ")"
+m_warmStarted = False
+Erase m_warmFired
 Application.StatusBar = False
-
 On Error GoTo 0
 End Sub
 
-' Called just before the real dispatch starts. Usually the prewarm
-' Edge processes have already exited on their own; if not, we wait
-' a short grace period and then kill any straggler holding a lock.
-Private Sub DrainPrewarmAndCleanup()
+' A warm-up started at the prompt but not finished - the run stopped first
+' (Nothing To Do, cancelled...). Its Edge closes by itself; its pages are
+' dropped.
+Private Sub ClearEdgeWarmUp()
+Dim w As Long
 On Error Resume Next
-
-Dim w As Long, prewarmPdf As String
-Dim drainStartT As Single: drainStartT = Timer
-Dim allDone As Boolean
-
-Do
-allDone = True
+If Not m_warmStarted Then Exit Sub
 For w = 0 To MAX_PARALLEL - 1
-prewarmPdf = Environ("TEMP") & "\osint_prewarm_w" & w & ".pdf"
-If Dir(prewarmPdf) = "" Then
-allDone = False
-Exit For
-End If
+If Dir(WarmPdfPath(w)) <> "" Then Kill WarmPdfPath(w)
 Next w
-If allDone Then Exit Do
-' 2 s ceiling is plenty - print-to-pdf of about:blank is sub-second.
-If Timer - drainStartT > 2 Then Exit Do
-SmartWait 0.1, True
-Loop
-
-' Belt-and-braces: kill any straggler msedge.exe still bound to
-' our worker profiles. No-op if prewarm already exited cleanly.
-For w = 0 To MAX_PARALLEL - 1
-KillEdgeWorkerProcesses w
-Next w
-
-' Drop the throwaway prewarm PDFs.
-For w = 0 To MAX_PARALLEL - 1
-prewarmPdf = Environ("TEMP") & "\osint_prewarm_w" & w & ".pdf"
-If Dir(prewarmPdf) <> "" Then Kill prewarmPdf
-Next w
-
-LogStep "PREWARM: drain done in " & Format(Timer - drainStartT, "0.00") & "s" & _
-" (allDone=" & allDone & ")"
-
-On Error GoTo 0
+m_warmStarted = False
+Erase m_warmFired
 End Sub
 
 ' Nudge Excel to the top so the next InputBox / MsgBox isn't hidden
@@ -1854,7 +1823,7 @@ Private Sub ApplySearchMode(ByVal mode As OsintSearchMode)
 m_searchMode = mode
 Select Case mode
 Case smFast
-' Raw speed: zero jitter, every barricade off.
+' Speed: a 2-3s gap, no circuit-breaker or retry backoff.
 USE_HEADLESS = True
 m_launchDelayMinSec = FAST_LAUNCH_DELAY_MIN_SEC
 m_launchDelayMaxSec = FAST_LAUNCH_DELAY_MAX_SEC
@@ -2123,6 +2092,9 @@ m_circuitTripCount = 0
 m_humanSolvePending = False
 m_lastHumanSolve = #12:00:00 AM#
 
+' Small pages left for the Visible re-run (v4.5), this batch.
+Set m_smallFlagged = New Collection
+
 If USE_HEADLESS Then
 RunSearchBatch = RunSearchBatchParallel(tasks, wsh)
 Else
@@ -2139,24 +2111,11 @@ If n = 0 Then Exit Function
 Dim batchStartT As Single: batchStartT = Timer
 LogStep "BATCH ALL start, n=" & n & ", maxParallel=" & MAX_PARALLEL
 
-' Make sure the profile pre-warm Edge processes have either
-' exited cleanly or been killed before we try to grab the
-' worker user-data-dirs. Usually they're long gone by now -
-' this is a sub-50 ms no-op in the typical case.
-DrainPrewarmAndCleanup
-
-' Cookie warm-up (see WARM_PROFILE_COOKIES_ENABLED / WarmEdgeProfileCookies).
-' Logged explicitly here - greppable in osint_debug.log - so runs can be
-' correlated against the "captchaFlagged=" count logged at BATCH ALL end
-' to see whether this actually moves the needle over time.
-' v3.9: warm-up now runs in ALL headless modes (Fast included), and
-' it's hidden/headless so no windows pop up.
-If WARM_PROFILE_COOKIES_ENABLED Then
+' Finish the Edge warm-up started at the prompt (PrewarmEdgeProfiles):
+' wait for each profile's page and for its Edge to close, check the page
+' for Google's privacy page, clear up. Every headless mode, Fast included;
+' logged as COOKIE WARM, to set against "captchaFlagged=" at BATCH ALL end.
 WarmEdgeProfileCookies
-LogStep "BATCH ALL: cookie warm-up RAN before main pass"
-Else
-LogStep "BATCH ALL: cookie warm-up SKIPPED (disabled)"
-End If
 
 ' Single main pass with inline retries. A task whose PDF lands at
 ' CAPTCHA size is requeued into the same pool (with a growing
@@ -2172,17 +2131,25 @@ LogPassSizes "main", mainSizes
 ' of the way)? Give those a further round of attempts at the
 ' longer retry timeout, with its own backoff-retry budget, before
 ' finally giving up on them.
+' v4.5: not a small page that isn't the robot page (SMALL_PAGE_RETRIES) -
+' a retry doesn't change it; the Visible re-run picks it up.
 Dim rescueList As Collection
 Set rescueList = New Collection
-Dim i As Long, a As Variant
+Dim i As Long, a As Variant, smallLeft As Long
 For i = 1 To n
 a = tasks(i)
+If SmallPageFlagged(CStr(a(1))) Then
+smallLeft = smallLeft + 1
+Else
 On Error Resume Next
 If Dir(CStr(a(1))) = "" Or FileLen(CStr(a(1))) <= MIN_PDF_SIZE_BYTES Then
 rescueList.Add tasks(i)
 End If
 On Error GoTo 0
+End If
 Next i
+If smallLeft > 0 Then LogStep "RESCUE PASS: " & smallLeft & _
+" small page(s) without the robot check left for the Visible re-run"
 
 If rescueList.count > 0 And Not bAbort Then
 LogStep "RESCUE PASS: " & rescueList.count & " files still missing - final retry"
@@ -2566,22 +2533,20 @@ End If
 ' flag the file for a human instead of quietly reporting
 ' it as a good result.
 If sz < CAPTCHA_SIZE_HINT Then
-' Size says "maybe CAPTCHA" - now CONFIRM by reading the page
-' content (v4.1). Only a content-confirmed CAPTCHA proceeds to
-' retry / flag / solve; a small-but-valid results page falls
-' through to the success path below.
-If IsCaptchaContent(qry(i), pg(i), wk(i), wsh) Then
-' Count this against the pool-wide brake before deciding what
-' to do with the individual task - a cluster of these means we
-' should stop launching entirely, not just delay this one.
-RegisterCaptchaHit
-
 ' Is it Google's "I'm not a robot" page (v4.4)? Read from the PDF's title:
 ' only that page opens the solve windows. Every other small page opened
-' them for nothing - the analyst found no check in them - and is retried as
-' before, then offered for the Visible re-run at the end of the run.
-Dim robotPage As Boolean
+' them for nothing - the analyst found no check in them.
+Dim robotPage As Boolean, smallCap As Long
 robotPage = PdfIsRobotCheck(pth(i))
+
+' Only the robot page counts against the pool-wide brake (v4.5) - a
+' cluster of those means we should stop launching entirely, not just
+' delay this one. Any other small page ("Verifying your request", a search
+' that found little) comes back the same on a retry: it gets
+' SMALL_PAGE_RETRIES, then is flagged for the Visible re-run.
+If robotPage Then RegisterCaptchaHit
+smallCap = maxRetries
+If Not robotPage And smallCap > SMALL_PAGE_RETRIES Then smallCap = SMALL_PAGE_RETRIES
 
 ' Human-solve: flag that the analyst should solve a CAPTCHA. The
 ' dispatch loop picks this up at the next cycle boundary. Cooldown
@@ -2601,7 +2566,7 @@ LogStep "  HUMAN-SOLVE armed after " & retriesUsed(i) & " retr(ies) (" & _
 End If
 End If
 
-If retriesUsed(i) < maxRetries Then
+If retriesUsed(i) < smallCap Then
 On Error Resume Next
 If Dir(pth(i)) <> "" Then Kill pth(i)
 On Error GoTo Fail
@@ -2632,7 +2597,7 @@ nextLaunchT(i) = DateAdd("s", CDbl(backoffSec), Now)
 
 LogStep "  TASK retry [" & i & "/" & n & "] CAPTCHA-size " & sz & _
 "B" & IIf(robotPage, " ('I'm not a robot' page)", " (no robot check, by its title)") & _
-" - requeued (attempt " & (retriesUsed(i) + 1) & "/" & (maxRetries + 1) & _
+" - requeued (attempt " & (retriesUsed(i) + 1) & "/" & (smallCap + 1) & _
 "), backing off " & Format(backoffSec, "0.0") & "s before relaunch"
 Else
 ' Out of attempts. Very likely a persistent block (it
@@ -2649,6 +2614,8 @@ flagPath = FlagPathWithSuffix(pth(i), CAPTCHA_FLAG_SUFFIX)
 On Error Resume Next
 If Dir(flagPath) <> "" Then Kill flagPath
 If Dir(pth(i)) <> "" Then Name pth(i) As flagPath
+' Not the robot page: no rescue pass for it (v4.5).
+If Not robotPage Then m_smallFlagged.Add True, LCase$(pth(i))
 On Error GoTo Fail
 
 If hadBackup(i) Then
@@ -2668,17 +2635,12 @@ m_captchaFlaggedCount = m_captchaFlaggedCount + 1
 
 LogStep "  TASK CAPTCHA-EXHAUSTED [" & i & "/" & n & "] w" & wk(i) & _
 " after " & (retriesUsed(i) + 1) & " attempt(s), last size=" & sz & _
-"B" & IIf(robotPage, " ('I'm not a robot' page)", "") & _
+"B" & IIf(robotPage, " ('I'm not a robot' page)", _
+" (no robot check, by its title - left for the Visible re-run)") & _
 " - flagged as '" & flagPath & "' (NOT counted as success) - [" & _
 lbl(i) & "] " & dsc(i)
 End If
 GoTo ContinuePollingTask
-Else
-' Content shows a real results page that just happens to be small -
-' accept it instead of flagging/retrying. Falls through to success.
-LogStep "  CONTENT-DETECT [" & i & "/" & n & "] small PDF " & sz & _
-"B is a VALID results page - accepting (not a CAPTCHA)"
-End If
 End If
 
 st(i) = 2
@@ -2872,10 +2834,11 @@ Dim utilPct As Long
 If passWallSec > 0 Then utilPct = (workerBusySec(w) * 100) \ passWallSec
 LogStep "  UTIL w" & w & " busy=" & workerBusySec(w) & "s/" & passWallSec & _
 "s = " & utilPct & "%"
+Next w
 ' Final safety sweep: guarantee no worker Edge process survives the
 ' end of this pass, even if one slipped past the per-task reap above.
-KillEdgeWorkerProcesses w
-Next w
+' One scan for both workers (v4.5).
+KillEdgeWorkerProcesses -1
 LogStep "  DISP [" & passLabel & "] launches=" & launchCount & _
 " inlineRetries=" & retryCount & _
 " dispatcher-sleep=" & (idleSleepMs \ 1000) & "." & _
@@ -2980,9 +2943,7 @@ Dim w As Long, i As Long
 
 ' 1. Kill the headless workers so their profiles are free for a
 ' visible Edge (can't share a --user-data-dir between two processes).
-For w = 0 To MAX_PARALLEL - 1
-KillEdgeWorkerProcesses w
-Next w
+KillEdgeWorkerProcesses -1
 SmartWait 1, True   ' let them die + release the profile locks
 
 ' 2. Requeue anything that was in flight - it was about to fail on
@@ -3299,19 +3260,19 @@ End If
 End Function
 
 ' Kill any msedge.exe whose command line references this worker's
-' profile dir (OSINT_EdgeWorker<idx>). Called after a timeout so
-' the worker's user-data-dir lock
-' is released and the next task can re-use the slot cleanly. Uses
-' WMI, which is available on locked-down VDIs without admin rights;
-' if WMI is blocked we just fall through.
+' profile dir (OSINT_EdgeWorker_<idx>) - every worker's when workerIdx is
+' -1 (v4.5: one WMI scan for both, where both are cleared). Called after a
+' timeout so the worker's user-data-dir lock is released and the next task
+' can re-use the slot cleanly. Mid-pass it stays per worker: a scan for
+' both would end the other worker's search. Uses WMI, which is available
+' on locked-down VDIs without admin rights; if WMI is blocked we just fall
+' through.
 '
 Private Sub KillEdgeWorkerProcesses(ByVal workerIdx As Long)
 On Error Resume Next
 Dim wmi As Object, procs As Object, p As Object
-Dim profileName As String, cmdLine As String
+Dim cmdLine As String, k As Long, hit As Boolean
 Dim killed As Long
-
-profileName = GetWorkerProfileName(workerIdx)
 
 Set wmi = GetObject("winmgmts:\\.\root\cimv2")
 If wmi Is Nothing Then Exit Sub
@@ -3325,16 +3286,23 @@ killed = 0
 For Each p In procs
 cmdLine = ""
 cmdLine = CStr(p.CommandLine)
-If Len(cmdLine) > 0 And _
-InStr(1, cmdLine, profileName, vbTextCompare) > 0 Then
+hit = False
+If Len(cmdLine) > 0 Then
+For k = 0 To MAX_PARALLEL - 1
+If workerIdx < 0 Or k = workerIdx Then
+If InStr(1, cmdLine, GetWorkerProfileName(k), vbTextCompare) > 0 Then hit = True
+End If
+Next k
+End If
+If hit Then
 p.Terminate
 killed = killed + 1
 End If
 Next p
 
 If killed > 0 Then
-LogStep "  KILL w" & workerIdx & " - terminated " & killed & _
-" orphan msedge.exe process(es)"
+LogStep "  KILL " & IIf(workerIdx < 0, "all workers", "w" & workerIdx) & _
+" - terminated " & killed & " orphan msedge.exe process(es)"
 End If
 End Sub
 
@@ -3416,7 +3384,7 @@ End Function
 ' shutting down). Whatever is left after that is ended by force.
 Private Sub CloseWorkerBrowsers(ByVal waitSec As Long, ByVal waitNoWindowSec As Long, _
 ByVal tag As String)
-Dim pids As Collection, asked As Long, limitSec As Long, startT As Date, w As Long
+Dim pids As Collection, asked As Long, limitSec As Long, startT As Date
 On Error Resume Next
 Set pids = WorkerEdgePids()
 If pids.count = 0 Then Exit Sub
@@ -3434,9 +3402,7 @@ Loop
 If pids.count = 0 Then
 LogStep tag & ": worker Edge closed normally after " & DateDiff("s", startT, Now) & "s"
 Else
-For w = 0 To MAX_PARALLEL - 1
-KillEdgeWorkerProcesses w
-Next w
+KillEdgeWorkerProcesses -1
 SmartWait 1, True
 LogStep tag & ": " & pids.count & " worker Edge process(es) still running after " & _
 limitSec & "s - ended by force"
@@ -3949,8 +3915,13 @@ MsgBox "Couldn't check the folder." & vbCrLf & "Error " & Err.Number & ": " & Er
 vbExclamation, "Privacy Page Check"
 End Sub
 
+' The Edge to launch - looked up once per run (v4.5), not per search.
 Private Function GetEdgePath() As String
 Dim candidates As Variant, p As Variant
+If Len(m_edgePath) > 0 Then
+GetEdgePath = m_edgePath
+Exit Function
+End If
 candidates = Array( _
 "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", _
 "C:\Program Files\Microsoft\Edge\Application\msedge.exe", _
@@ -3958,132 +3929,12 @@ Environ("LOCALAPPDATA") & "\Microsoft\Edge\Application\msedge.exe")
 
 For Each p In candidates
 If Dir(CStr(p)) <> "" Then
-GetEdgePath = CStr(p)
+m_edgePath = CStr(p)
+GetEdgePath = m_edgePath
 Exit Function
 End If
 Next p
 GetEdgePath = "msedge.exe"
-End Function
-
-' ---- Content-based CAPTCHA confirmation (v4.1) ----
-' Re-fetches the same query HEADLESS with --dump-dom (DOM to a text
-' file) and reads it to decide whether a small page is a real CAPTCHA
-' or a valid results page. Returns TRUE if it's (or is assumed to be)
-' a CAPTCHA. Only called on pages already below CAPTCHA_SIZE_HINT, so
-' it's rare - not an every-search cost.
-'
-' Safety-first: TRUE unless we can positively read a results page.
-' A read failure/timeout defaults to TRUE, so a genuine block is
-' never accepted as a clean result.
-Private Function IsCaptchaContent(ByVal query As String, ByVal PageNum As Long, _
-ByVal workerIdx As Long, wsh As Object) As Boolean
-IsCaptchaContent = True   ' safe default
-
-If Not CAPTCHA_CONTENT_DETECT_ENABLED Then Exit Function
-
-On Error GoTo Fallback
-
-Dim edgeExe As String, profilePath As String, outPath As String
-Dim baseURL As String, cmd As String, Q As String
-Q = Chr$(34)   ' one double-quote
-
-edgeExe = GetEdgePath()
-If Len(edgeExe) = 0 Then Exit Function
-profilePath = GetWorkerProfilePath(workerIdx)
-outPath = Environ$("TEMP") & "\osint_capdetect_w" & workerIdx & ".html"
-
-' Free this worker's profile + clear any old probe output.
-KillEdgeWorkerProcesses workerIdx
-On Error Resume Next
-If Dir(outPath) <> "" Then Kill outPath
-On Error GoTo Fallback
-
-baseURL = SearchURL(query, PageNum)
-
-' Headless --dump-dom, stdout redirected to a file via cmd. Hidden.
-cmd = "cmd.exe /c " & Q & Q & edgeExe & Q & _
-" --headless=new --disable-gpu" & _
-" --user-data-dir=" & Q & profilePath & Q & _
-" --no-first-run --no-default-browser-check --disable-extensions" & _
-" --disable-sync --dump-dom " & Q & baseURL & Q & _
-" > " & Q & outPath & Q & " 2>nul" & Q
-wsh.Run cmd, 0, False   ' 0 = hidden, don't wait (we poll below)
-
-' Poll for the DOM file to be written (the redirect flushes when Edge
-' exits after dumping), bounded by CAPTCHA_DETECT_TIMEOUT_SEC.
-Dim waited As Single
-waited = 0
-Do
-SmartWait 0.4, True
-waited = waited + 0.4
-If Dir(outPath) <> "" Then
-If FileLen(outPath) > 200 Then Exit Do
-End If
-If waited >= CAPTCHA_DETECT_TIMEOUT_SEC Then Exit Do
-Loop
-
-KillEdgeWorkerProcesses workerIdx   ' clean the probe process
-
-If Dir(outPath) = "" Then
-LogStep "  CONTENT-DETECT w" & workerIdx & ": no DOM captured - assuming CAPTCHA (safe default)"
-IsCaptchaContent = True
-GoTo CleanUp
-End If
-If FileLen(outPath) < 100 Then
-LogStep "  CONTENT-DETECT w" & workerIdx & ": empty DOM - assuming CAPTCHA (safe default)"
-IsCaptchaContent = True
-GoTo CleanUp
-End If
-
-Dim html As String
-html = LCase$(ReadTextFile(outPath))
-
-Dim isCap As Boolean, isResults As Boolean
-isCap = (InStr(html, "unusual traffic") > 0) _
-Or (InStr(html, "/sorry/") > 0) _
-Or (InStr(html, "g-recaptcha") > 0) _
-Or (InStr(html, "recaptcha") > 0) _
-Or (InStr(html, "id=" & Q & "recaptcha" & Q) > 0) _
-Or (InStr(html, "not a robot") > 0)
-
-isResults = (InStr(html, "result-stats") > 0) _
-Or (InStr(html, "id=" & Q & "search" & Q) > 0) _
-Or (InStr(html, "id=" & Q & "rso" & Q) > 0) _
-Or (InStr(html, "id=" & Q & "result-stats" & Q) > 0)
-
-If isCap Then
-IsCaptchaContent = True
-LogStep "  CONTENT-DETECT w" & workerIdx & ": CAPTCHA markers found -> CAPTCHA"
-ElseIf isResults Then
-IsCaptchaContent = False
-LogStep "  CONTENT-DETECT w" & workerIdx & ": results markers found -> VALID"
-Else
-IsCaptchaContent = True
-LogStep "  CONTENT-DETECT w" & workerIdx & ": inconclusive DOM - assuming CAPTCHA (safe default)"
-End If
-
-CleanUp:
-On Error Resume Next
-If Dir(outPath) <> "" Then Kill outPath
-On Error GoTo 0
-Exit Function
-
-Fallback:
-IsCaptchaContent = True
-On Error Resume Next
-If Dir(outPath) <> "" Then Kill outPath
-On Error GoTo 0
-End Function
-
-' Reads a whole text file into a string (used for the DOM probe).
-Private Function ReadTextFile(ByVal path As String) As String
-On Error Resume Next
-Dim FSO As Object, ts As Object
-Set FSO = CreateObject("Scripting.FileSystemObject")
-Set ts = FSO.OpenTextFile(path, 1)   ' 1 = ForReading
-ReadTextFile = ts.ReadAll
-ts.Close
-On Error GoTo 0
 End Function
 
 
@@ -4451,6 +4302,17 @@ If m_smallAccepted Is Nothing Then Exit Function
 v = m_smallAccepted(LCase$(savePath))
 SmallResultAccepted = True
 NotKept:
+End Function
+
+' True when this search was flagged this run as a small page that isn't
+' the robot page (v4.5): the rescue pass leaves it for the Visible re-run.
+Private Function SmallPageFlagged(ByVal savePath As String) As Boolean
+Dim v As Variant
+On Error GoTo NotFlagged
+If m_smallFlagged Is Nothing Then Exit Function
+v = m_smallFlagged(LCase$(savePath))
+SmallPageFlagged = True
+NotFlagged:
 End Function
 
 ' ---- Window / SendKeys helpers (interactive fallback only) ----
@@ -4946,7 +4808,12 @@ End Function
 ' DoEvents-friendly sleep. Keeps Excel responsive, listens for the
 ' ESC key so the analyst can cancel, and survives a midnight
 ' rollover (Timer resets to 0 after 86 400 seconds).
+' v4.5: rests WAIT_SLICE_MS between looks (Windows' Sleep). It used to loop
+' flat out, which kept one CPU core at 100% for the whole run - half of a
+' 2-vCPU VDI, taken from the two Edge workers. Excel, ESC and the Visible-
+' mode timings are unchanged: it still looks every 10-20 ms.
 Sub SmartWait(Seconds As Single, Optional IgnoreESC As Boolean = False)
+Const WAIT_SLICE_MS As Long = 10
 Dim EndTime As Single
 EndTime = Timer + Seconds
 Do While Timer < EndTime
@@ -4958,6 +4825,7 @@ Exit Sub
 End If
 End If
 If Timer < EndTime - 86000 Then EndTime = EndTime - 86400
+Sleep WAIT_SLICE_MS
 Loop
 
 ' Drain any ESC presses we swallowed while ignoring them.

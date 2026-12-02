@@ -99,7 +99,7 @@ Public Sub PushTrackerRow(ByVal targetSheet As String, ByVal ecmID As String)
         masterWs.Cells(mRow, 1).Value = Now
         masterWs.Cells(mRow, 2).Value = Environ("USERNAME")
         masterWs.Cells(mRow, 3).Value = ecmID
-        masterWs.Cells(mRow, 4).Value = "3.5"
+        masterWs.Cells(mRow, 4).Value = "3.6.1"
         If openedHidden Then
             masterWb.Close SaveChanges:=True
         Else
