@@ -20,6 +20,10 @@ Attribute VB_Name = "modInstallUpdate"
 '     narrative, Rename and PDF Merge take 5 counterparties (and the Rename
 '     form offers CTS Report for counterparties); ThisWorkbook
 '     fits Sheet1 to the window on opening
+'   - PDF Merge's macro asks Module2 first (PdfMergeAllStart), which
+'     merges every entity in one go once Backend_Settings B5 holds the
+'     OSDD Merge All flow's Run URL (Alt+F8 PdfMergeAllSetup); with B5
+'     empty the button is as before
 '   - Sheet1's code: a name typed or pasted in J13 / J18-J22 fills the
 '     Negative News cell beside it with the name OSDD Search will search
 '     (Module2 OsddFillNegNews); ThisWorkbook: Ctrl+V on Sheet1 pastes as
@@ -61,6 +65,10 @@ Private Const RESET_LINE As String = _
     "ws.Range(""J5:J11, J13:J15, J18:J23, T18:T23, G27, L27:S27, T27:U27, V14:AB14, V18:AB22"").Value = """""
 ' How much of RESET_LINE every earlier version of that line shares.
 Private Const RESET_PREFIX As Long = 54
+' PDF Merge's first line: Module2 merges every entity in one go once
+' Backend_Settings B5 holds the OSDD Merge All flow's Run URL (v4.12).
+Private Const MERGE_HOOK As String = _
+    "If Module2.PdfMergeAllStart() Then Exit Sub   ' every entity at once (Module2 v4.12)"
 
 '------------------------------------------------------------------
 ' STEP 1 - the code
@@ -225,12 +233,24 @@ Private Function PatchCode(ByVal proj As Object) As String
     Dim nNavyBtn As Long, nNavyTitle As Long, hasFindButton As Boolean
     Dim nBlock As Long, nSheetHook As Long, needSheetHook As Boolean, nAlertRows As Long
     Dim nRenRow As Long, nRenCts As Long, nIso3 As Long
+    Dim nMergeAll As Long, nMergeAllDone As Long, hasMergeHook As Boolean, mergeAllReady As Boolean
     Dim openNote As String, out As String, smNote As String, nameNote As String, pasteNote As String
+
+    ' PDF Merge's first line only goes in with a Module2 that has PdfMergeAllStart.
+    For Each comp In proj.VBComponents
+        If comp.Name <> SELF And Left$(comp.Name, 10) <> "zOldModule" And comp.Type = 1 Then
+            If comp.CodeModule.CountOfLines > 0 Then
+                If InStr(comp.CodeModule.Lines(1, comp.CodeModule.CountOfLines), _
+                    "Public Function PdfMergeAllStart(") > 0 Then mergeAllReady = True
+            End If
+        End If
+    Next comp
 
     For Each comp In proj.VBComponents
         If comp.Name <> SELF And Left$(comp.Name, 10) <> "zOldModule" Then
             Set cm = comp.CodeModule
             hasFindButton = False
+            hasMergeHook = False
             needSheetHook = False
             If cm.CountOfLines > 0 And comp.Type = 100 Then
                 ' Sheet1's change handler: add the panel hook, or swap the
@@ -239,6 +259,7 @@ Private Function PatchCode(ByVal proj As Object) As String
                     InStr(cm.Lines(1, cm.CountOfLines), SHEET_HOOK_MARK) = 0
             End If
             If cm.CountOfLines > 0 Then hasFindButton = (InStr(cm.Lines(1, cm.CountOfLines), "Private Function FindButton(") > 0)
+            If cm.CountOfLines > 0 Then hasMergeHook = (InStr(cm.Lines(1, cm.CountOfLines), "Module2.PdfMergeAllStart()") > 0)
             i = 1
             Do While i <= cm.CountOfLines
                 ln = cm.Lines(i, 1)
@@ -349,6 +370,16 @@ Private Function PatchCode(ByVal proj As Object) As String
                     cm.ReplaceLine i, ind & "(InStr(1, txt, ""OSDD"", vbTextCompare) > 0 And " & _
                         "InStr(1, txt, ""Inputs"", vbTextCompare) = 0) Or _"
                     nNavy = nNavy + 1
+                ElseIf t = "Sub Trigger_PAD_Merge_Flow()" Or t = "Public Sub Trigger_PAD_Merge_Flow()" Then
+                    ' PDF Merge asks Module2 first: every entity in one go once
+                    ' Backend_Settings B5 holds the OSDD Merge All flow's Run URL.
+                    If hasMergeHook Then
+                        nMergeAllDone = nMergeAllDone + 1
+                    ElseIf mergeAllReady Then
+                        cm.InsertLines i + 1, ind & MERGE_HOOK
+                        i = i + 1
+                        nMergeAll = nMergeAll + 1
+                    End If
                 End If
                 i = i + 1
             Loop
@@ -421,6 +452,12 @@ Private Function PatchCode(ByVal proj As Object) As String
     out = out & Item(nMergeMenu, 1, "PDF Merge: menu without Counterparty 6")
     out = out & Item(nMergeCase, 1, "PDF Merge: Counterparty 6 choice removed")
     out = out & Item(nMergeMsg, 1, "PDF Merge: 'enter a number from 0 to 5'")
+    If mergeAllReady Or nMergeAllDone > 0 Then
+        out = out & Item(nMergeAll + nMergeAllDone, 1, "PDF Merge: every entity in one go, once B5 has the flow's Run URL" & _
+            IIf(nMergeAll = 0 And nMergeAllDone > 0, " (already)", ""))
+    Else
+        out = out & "   NOT DONE  PDF Merge for every entity - it needs this update's Module2.bas" & vbCrLf
+    End If
     out = out & Item(nNavy, 1, "Navy & Gold styles the OSDD Search Inputs banner as a banner")
     out = out & Item(nNavyBtn, 1, "Navy & Gold moves only shapes with a macro as buttons")
     out = out & Item(nNavyTitle, 1, "Navy & Gold title: Beta 3.6.1")

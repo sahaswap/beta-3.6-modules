@@ -1,0 +1,71 @@
+OSDD Merge All - the Power Automate Desktop flow behind PDF Merge (Module2 v4.12)
+=================================================================================
+
+One click on PDF Merge merges the customer's and every counterparty's
+OSDD search PDFs, each into the case folder under the name the
+one-entity merge gives it:
+    <ECM>_<Alert>_<customer name>_MergedOSDD.pdf
+    <ECM>_<Alert>_CP1_<name>_MergedOSDD.pdf  ... to CP5
+Merging again replaces the earlier file.
+
+Excel does the choosing. For each entity it takes its search PDFs for
+this case and alert from the case's OSDD Searches folder, in
+search-number order (highest first, as the one-entity flow sorts them,
+but with 10 and up in their place), leaves out the flagged
+_CAPTCHA_UNRESOLVED / _CONSENT_UNRESOLVED copies, copies the rest to
+%LOCALAPPDATA%\OsddMergeAll and starts this flow, which only merges.
+
+
+SET UP (once)
+-------------
+1. Power Automate Desktop > + New flow > name it  OSDD Merge All  >
+   Create. It needs no input variables.
+2. Copy every line between the two "-----" lines at the bottom of this
+   file, click in the flow's empty main area and paste (Ctrl+V). Save,
+   and close the designer.
+3. In the Power Automate console: the flow's ... menu > Properties >
+   Details > Run URL - copy it.
+4. In the tool: Alt+F8 > PdfMergeAllSetup > Run, paste the Run URL, OK.
+   (It goes in Backend_Settings B5. Run it again with the box empty to
+   go back to one entity at a time.)
+
+
+USING IT
+--------
+- Stop the Merge Watcher flow first if it is running: Power Automate
+  runs one flow at a time.
+- Click PDF Merge. Power Automate asks once whether to run the flow:
+  yes. When it has finished it lists each entity - how many PDFs, and
+  how many flagged ones were left out.
+- If the flow stops with an error on "Merge PDF files", a merged PDF is
+  probably open: close it and click PDF Merge again. The entities after
+  that one weren't merged; the new click redoes them all.
+- To merge one entity from files you pick (for example to put a
+  flagged page in): Alt+F8 > PdfMergeOneEntity - the old prompt and
+  file picker.
+- The order is one setting at the top of Module2:
+  MERGE_ALL_HIGHEST_FIRST (True: highest search number first;
+  False: 1, 2, 3 ...).
+
+
+----- copy from the next line -----
+System.GetEnvironmentVariable.GetEnvironmentVariable Name: $'''LOCALAPPDATA''' Value=> LocalAppData
+Folder.GetFiles Folder: $'''%LocalAppData%\\OsddMergeAll''' FileFilter: $'''*.txt''' IncludeSubfolders: False FailOnAccessDenied: True SortBy1: Folder.SortBy.Name SortDescending1: False SortBy2: Folder.SortBy.NoSort SortDescending2: False SortBy3: Folder.SortBy.NoSort SortDescending3: False Files=> Jobs
+IF Jobs.Count = 0 THEN
+    Display.ShowMessageDialog.ShowMessage Title: $'''PDF Merge''' Message: $'''Nothing to merge - click PDF Merge in the tool.''' Icon: Display.Icon.None Buttons: Display.Buttons.OK DefaultButton: Display.DefaultButton.Button1 IsTopMost: True ButtonPressed=> ButtonPressed
+    EXIT Code: 0
+END
+SET Report TO $''''''
+LOOP FOREACH Job IN Jobs
+    File.ReadTextFromFile.ReadTextAsList File: Job Encoding: File.TextFileEncoding.UTF8 Contents=> JobLines
+    Folder.GetFiles Folder: JobLines[2] FileFilter: $'''*.pdf''' IncludeSubfolders: False FailOnAccessDenied: True SortBy1: Folder.SortBy.Name SortDescending1: False SortBy2: Folder.SortBy.NoSort SortDescending2: False SortBy3: Folder.SortBy.NoSort SortDescending3: False Files=> PdfCopies
+    IF PdfCopies.Count > 0 THEN
+        Pdf.MergeFiles PDFFiles: PdfCopies MergedPDFPath: JobLines[1] IfFileExists: Pdf.IfFileExists.Overwrite PasswordDelimiter: $''',''' MergedPDF=> MergedPDF
+        File.Delete Files: PdfCopies
+    END
+    SET Report TO $'''%Report%
+%JobLines[0]%'''
+    File.Delete Files: Job
+END
+Display.ShowMessageDialog.ShowMessage Title: $'''PDF Merge''' Message: $'''Merged into the case folder:%Report%''' Icon: Display.Icon.None Buttons: Display.Buttons.OK DefaultButton: Display.DefaultButton.Button1 IsTopMost: True ButtonPressed=> ButtonPressed
+----- to the line above -----

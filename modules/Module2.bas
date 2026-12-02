@@ -599,6 +599,14 @@ Private m_warmGoogle As Boolean
 ' The Edge to launch, looked up once per run (v4.5).
 Private m_edgePath As String
 
+' PDF Merge for every entity at once (v4.12): the Backend_Settings cell that
+' holds the OSDD Merge All flow's Run URL, the order each entity's PDFs go in
+' (highest search number first, as the one-entity merge sorts them), and
+' PdfMergeOneEntity's switch for one click of the one-entity merge.
+Private Const MERGE_ALL_URL_CELL As String = "B5"
+Private Const MERGE_ALL_HIGHEST_FIRST As Boolean = True
+Private m_mergeOneEntity As Boolean
+
 ' The ECM import watcher (EcmWatchTick): when its next check is due, and
 ' whether an import is running.
 Private mEcmNextTick As Date
@@ -743,18 +751,9 @@ negWords = " AND (arrest OR corruption OR sentencing OR money laundering OR AML 
 "OR counterfeit OR terror OR investigat*, indict*, charge?, court, lawsuit, " & _
 "judgment, fines, penalties, regulat*, fraud, scam, incarcerat*)"
 
-baseFileName = ecmCase & "_" & AlertID
-baseFileName = Replace(baseFileName, " ", "_")
-Do While InStr(baseFileName, "__") > 0
-baseFileName = Replace(baseFileName, "__", "_")
-Loop
-' Trim any stray underscores the sanitiser left at the edges.
-Do While Len(baseFileName) > 0 And Right(baseFileName, 1) = "_"
-baseFileName = Left(baseFileName, Len(baseFileName) - 1)
-Loop
-Do While Len(baseFileName) > 0 And Left(baseFileName, 1) = "_"
-baseFileName = Mid(baseFileName, 2)
-Loop
+' "<ECM>_<Alert>", the start of every search file's name (OsddBaseName - the
+' PDF Merge for every entity looks for the same start).
+baseFileName = OsddBaseName(ecmCase, AlertID)
 
 caseFolderPath = desktopPath & "\" & ecmCase
 If Not FSO.FolderExists(caseFolderPath) Then FSO.CreateFolder caseFolderPath
@@ -8335,4 +8334,401 @@ Private Sub PutClipboardText(ByVal s As String)
     EmptyClipboard
     If SetClipboardData(13, h) = 0 Then GlobalFree h
     CloseClipboard
+End Sub
+
+'==================================================================
+' PDF Merge for every entity at once (v4.12)
+'
+' Once Backend_Settings B5 holds the Run URL of the "OSDD Merge All"
+' Power Automate Desktop flow (PAD_OSDD_Merge_All.txt; Alt+F8
+' PdfMergeAllSetup puts it there), the PDF Merge button - Module10's
+' Trigger_PAD_Merge_Flow, which asks PdfMergeAllStart first - merges the
+' customer's and every counterparty's search PDFs in one go. Each goes
+' into the case folder under the name the one-entity merge gives it,
+' <ECM>_<Alert>_<customer name>_MergedOSDD.pdf or
+' <ECM>_<Alert>_CP<k>_<name>_MergedOSDD.pdf, so merging again replaces
+' it. With B5 empty the button asks for one entity, as before; Alt+F8
+' PdfMergeOneEntity always does.
+'
+' The choosing is done here and the flow only merges. Each entity's
+' search PDFs for this case and alert ("<ECM>_<Alert>_CP1_<n>_...") in
+' the case's OSDD Searches folder, in search-number order and without
+' the flagged copies, are copied as 001.pdf, 002.pdf... into a folder of
+' their own under %LOCALAPPDATA%\OsddMergeAll, with a job file beside it
+' holding three lines: the entity's line for the flow's closing message,
+' the merged PDF's path and that folder. The flow merges each job, then
+' deletes the copies and the job file. An entity with a single PDF has it
+' copied straight to its merged name. Only counts are logged.
+'==================================================================
+
+' The PDF Merge button asks this first. True when it has dealt with the
+' click - started the flow, or said why it couldn't; False to let the
+' button ask for one entity, as before (B5 empty, or PdfMergeOneEntity).
+Public Function PdfMergeAllStart() As Boolean
+    Dim url As String, ws As Worksheet, FSO As Object, fl As Object, picked As Collection
+    Dim ecmRaw As String, alertRaw As String, caseDir As String, srcDir As String, root As String
+    Dim base As String, tags(1 To 6) As String, outNames(1 To 6) As String, nEnt As Long
+    Dim pdfNames As New Collection, r As Long, i As Long, k As Long, jobDir As String, msg As String
+    Dim nFlagged As Long, total As Long, totalFlagged As Long, mergedPath As String, errNum As Long
+
+    If m_mergeOneEntity Then
+        m_mergeOneEntity = False
+        Exit Function
+    End If
+    On Error Resume Next
+    url = Trim$(CStr(ThisWorkbook.Sheets("Backend_Settings").Range(MERGE_ALL_URL_CELL).Value))
+    Set ws = ThisWorkbook.Sheets("Sheet1")
+    On Error GoTo 0
+    If url = "" Or ws Is Nothing Then Exit Function
+    PdfMergeAllStart = True
+    If LCase$(Left$(url, 17)) <> "ms-powerautomate:" Then
+        MsgBox "Backend_Settings " & MERGE_ALL_URL_CELL & " doesn't hold a Power Automate Run URL " & _
+            "(one starts ms-powerautomate:). Alt+F8 PdfMergeAllSetup puts the right one there.", _
+            vbExclamation, "PDF Merge"
+        Exit Function
+    End If
+    On Error GoTo Fail
+
+    ' Every entity named on Sheet1, with the part of its merged PDF's name
+    ' the one-entity merge takes (Module10: the name, or CP<k>_<name>).
+    If Trim$(CStr(ws.Range("J13").Value)) <> "" Then
+        nEnt = 1
+        tags(1) = "Customer"
+        outNames(1) = Trim$(CStr(ws.Range("J13").Value))
+    End If
+    For r = CP_FIRST_ROW To CP_LAST_ROW
+        If Trim$(CStr(ws.Range("J" & r).Value)) <> "" Then
+            nEnt = nEnt + 1
+            tags(nEnt) = "CP" & (r - CP_FIRST_ROW + 1)
+            outNames(nEnt) = tags(nEnt) & "_" & Trim$(CStr(ws.Range("J" & r).Value))
+        End If
+    Next r
+    ecmRaw = Trim$(CStr(ws.Range("J9").Value))
+    alertRaw = Trim$(CStr(ws.Range("J10").Value))
+    If ecmRaw = "" Or nEnt = 0 Then
+        MsgBox IIf(ecmRaw = "", "There's no ECM Case ID in J9 - the case folder is found by it.", _
+            "There's no customer or counterparty name on Sheet1 to merge PDFs for."), vbExclamation, "PDF Merge"
+        Exit Function
+    End If
+
+    ' The case folder the search saved to, and the start its files' names share.
+    caseDir = OsddCaseFolder(SanitizeFileNamePart(ecmRaw))
+    If caseDir = "" Then caseDir = PickOsddCaseFolder()
+    If caseDir = "" Then Exit Function
+    srcDir = caseDir & "\OSDD Searches"
+    base = OsddBaseName(SanitizeFileNamePart(ecmRaw), SanitizeFileNamePart(alertRaw))
+    Set FSO = CreateObject("Scripting.FileSystemObject")
+    For Each fl In FSO.GetFolder(srcDir).Files
+        pdfNames.Add CStr(fl.Name)
+    Next fl
+
+    ' A clean working folder: whatever an earlier click left goes first.
+    root = Environ$("LOCALAPPDATA") & "\OsddMergeAll"
+    If FSO.FolderExists(root) Then
+        On Error Resume Next
+        FSO.DeleteFolder root, True
+        On Error GoTo Fail
+        If FSO.FolderExists(root) Then
+            MsgBox "The last merge's copies couldn't be cleared - is the OSDD Merge All flow still " & _
+                "running? Let it finish, then click PDF Merge again.", vbExclamation, "PDF Merge"
+            Exit Function
+        End If
+    End If
+    FSO.CreateFolder root
+
+    For i = 1 To nEnt
+        nFlagged = 0
+        Set picked = MergeAllPick(pdfNames, base & "_" & tags(i) & "_", nFlagged)
+        jobDir = root & "\" & i & "_" & tags(i)
+        FSO.CreateFolder jobDir
+        mergedPath = caseDir & "\" & MergeNamePart(ecmRaw) & "_" & MergeNamePart(alertRaw) & "_" & _
+            MergeNamePart(outNames(i)) & "_MergedOSDD.pdf"
+        If picked.Count = 1 Then
+            ' One PDF is its own merged PDF: copied here, the flow only reports it.
+            On Error Resume Next
+            FSO.CopyFile srcDir & "\" & picked(1), mergedPath, True
+            errNum = Err.Number
+            On Error GoTo Fail
+            If errNum <> 0 Then
+                MsgBox tags(i) & "'s merged PDF couldn't be written - is it open? Close it and click " & _
+                    "PDF Merge again.", vbExclamation, "PDF Merge"
+                Exit Function
+            End If
+        Else
+            For k = 1 To picked.Count
+                FSO.CopyFile srcDir & "\" & picked(k), jobDir & "\" & Format$(k, "000") & ".pdf", True
+            Next k
+        End If
+        If picked.Count = 0 Then
+            msg = tags(i) & ": no search PDFs for this case and alert"
+        Else
+            msg = tags(i) & ": " & picked.Count & IIf(picked.Count = 1, " PDF", " PDFs")
+        End If
+        If nFlagged > 0 Then msg = msg & ", " & nFlagged & " flagged left out"
+        MergeAllWriteJob root & "\" & i & "_" & tags(i) & ".txt", msg & vbCrLf & mergedPath & vbCrLf & jobDir
+        total = total + picked.Count
+        totalFlagged = totalFlagged + nFlagged
+    Next i
+    If total = 0 Then
+        On Error Resume Next
+        FSO.DeleteFolder root, True
+        On Error GoTo 0
+        If totalFlagged > 0 Then
+            msg = "The only search PDFs for this case and alert are flagged ones (" & totalFlagged & _
+                ") - nothing to merge. Alt+F8 PdfMergeOneEntity merges files you pick."
+        Else
+            msg = "There are no search PDFs for this case and alert in its OSDD Searches folder - " & _
+                "nothing to merge."
+        End If
+        MsgBox msg, vbExclamation, "PDF Merge"
+        Exit Function
+    End If
+
+    LogStep "MERGE ALL: " & nEnt & " entities, " & total & " PDFs, " & totalFlagged & _
+        " flagged left out - starting the flow"
+    On Error Resume Next
+    CreateObject("Shell.Application").ShellExecute url
+    If Err.Number <> 0 Then
+        Err.Clear
+        ThisWorkbook.FollowHyperlink Address:=url
+    End If
+    If Err.Number <> 0 Then
+        MsgBox "Power Automate couldn't be started (" & Err.Description & "). Check the Run URL in " & _
+            "Backend_Settings " & MERGE_ALL_URL_CELL & " (Alt+F8 PdfMergeAllSetup).", vbExclamation, "PDF Merge"
+    End If
+    On Error GoTo 0
+    Exit Function
+Fail:
+    MsgBox "PDF Merge stopped: error " & Err.Number & ": " & Err.Description, vbExclamation, "PDF Merge"
+End Function
+
+' Alt+F8, once: puts the OSDD Merge All flow's Run URL in Backend_Settings
+' B5 (PAD_OSDD_Merge_All.txt says where Power Automate shows it). Empty
+' turns the one-click merge off again.
+Public Sub PdfMergeAllSetup()
+    Dim ws As Worksheet, v As Variant, url As String, wasProt As Boolean
+    On Error Resume Next
+    Set ws = ThisWorkbook.Sheets("Backend_Settings")
+    On Error GoTo Fail
+    If ws Is Nothing Then
+        MsgBox "This workbook has no Backend_Settings sheet.", vbExclamation, "PDF Merge"
+        Exit Sub
+    End If
+    v = Application.InputBox("Paste the Run URL of the OSDD Merge All flow (Power Automate: the " & _
+        "flow's Properties > Details > Run URL)." & vbCrLf & vbCrLf & _
+        "Leave it empty to merge one entity at a time again.", "PDF Merge for every entity", _
+        Trim$(CStr(ws.Range(MERGE_ALL_URL_CELL).Value)), Type:=2)
+    If VarType(v) = vbBoolean Then Exit Sub                   ' Cancel
+    url = Trim$(CStr(v))
+    If url <> "" And LCase$(Left$(url, 17)) <> "ms-powerautomate:" Then
+        MsgBox "That isn't a Run URL - one starts ms-powerautomate:. Nothing was changed.", _
+            vbExclamation, "PDF Merge"
+        Exit Sub
+    End If
+    wasProt = ws.ProtectContents
+    If wasProt Then ws.Unprotect Password:="p7ss"
+    If Trim$(CStr(ws.Range("A5").Value)) = "" Then ws.Range("A5").Value = "Flow_MergeAll"
+    ws.Range(MERGE_ALL_URL_CELL).Value = url
+    If wasProt Then ws.Protect Password:="p7ss"
+    MsgBox IIf(url = "", "One-click merge is off: PDF Merge asks for one entity, as before.", _
+        "Saved. PDF Merge now merges every entity in one go. Stop the Merge Watcher flow first " & _
+        "if it is running - Power Automate runs one flow at a time."), vbInformation, "PDF Merge"
+    Exit Sub
+Fail:
+    MsgBox "Backend_Settings couldn't be changed (" & Err.Description & "). Put the Run URL in its " & _
+        "cell " & MERGE_ALL_URL_CELL & " by hand.", vbExclamation, "PDF Merge"
+End Sub
+
+' Alt+F8: the one-entity PDF Merge - pick the entity, then the PDFs - even
+' with the Run URL in B5, e.g. to put a flagged page in by hand.
+Public Sub PdfMergeOneEntity()
+    m_mergeOneEntity = True
+    On Error Resume Next
+    Application.Run "'" & ThisWorkbook.Name & "'!Trigger_PAD_Merge_Flow"
+    If Err.Number <> 0 Then MsgBox "PDF Merge didn't run: " & Err.Description, vbExclamation, "PDF Merge"
+    On Error GoTo 0
+    m_mergeOneEntity = False
+End Sub
+
+' "<ECM>_<Alert>" as every search file's name starts: the two parts as
+' SanitizeFileNamePart leaves them, spaces as "_", no "__", and no "_" at
+' either end.
+Private Function OsddBaseName(ByVal ecmPart As String, ByVal alertPart As String) As String
+    Dim s As String
+    s = Replace(ecmPart & "_" & alertPart, " ", "_")
+    Do While InStr(s, "__") > 0
+        s = Replace(s, "__", "_")
+    Loop
+    Do While Len(s) > 0 And Right$(s, 1) = "_"
+        s = Left$(s, Len(s) - 1)
+    Loop
+    Do While Len(s) > 0 And Left$(s, 1) = "_"
+        s = Mid$(s, 2)
+    Loop
+    OsddBaseName = s
+End Function
+
+' The search PDFs among fileNames that are one entity's for this case and
+' alert - prefix ("<ECM>_<Alert>_CP1_"), the search number, "_" - in number
+' order (highest first while MERGE_ALL_HIGHEST_FIRST), without the flagged
+' copies. nFlagged counts the flagged searches with no unflagged file.
+Private Function MergeAllPick(ByVal fileNames As Collection, ByVal prefix As String, _
+    ByRef nFlagged As Long) As Collection
+    Dim nm As Variant, s As String, rest As String, p As Long, num As Long, i As Long, j As Long
+    Dim keepNum() As Long, keepName() As String, nKeep As Long, flagNum() As Long, nFlag As Long
+    Dim t As Long, ts As String, goesFirst As Boolean, dup As Boolean, picked As New Collection
+
+    ReDim keepNum(1 To fileNames.Count + 1)
+    ReDim keepName(1 To fileNames.Count + 1)
+    ReDim flagNum(1 To fileNames.Count + 1)
+    For Each nm In fileNames
+        s = CStr(nm)
+        If StrComp(Left$(s, Len(prefix)), prefix, vbTextCompare) = 0 And LCase$(Right$(s, 4)) = ".pdf" Then
+            rest = Mid$(s, Len(prefix) + 1)
+            p = InStr(rest, "_")
+            If p > 1 And p < 7 Then
+                If Not (Left$(rest, p - 1) Like "*[!0-9]*") Then
+                    num = CLng(Left$(rest, p - 1))
+                    If InStr(1, s, CAPTCHA_FLAG_SUFFIX, vbTextCompare) > 0 Or _
+                        InStr(1, s, CONSENT_FLAG_SUFFIX, vbTextCompare) > 0 Then
+                        nFlag = nFlag + 1
+                        flagNum(nFlag) = num
+                    Else
+                        nKeep = nKeep + 1
+                        keepNum(nKeep) = num
+                        keepName(nKeep) = s
+                    End If
+                End If
+            End If
+        End If
+    Next nm
+
+    ' A flagged copy counts only when its search has no good file (an
+    ' earlier run's leftover doesn't), and once.
+    For i = 1 To nFlag
+        dup = False
+        For j = 1 To nKeep
+            If keepNum(j) = flagNum(i) Then dup = True
+        Next j
+        For j = 1 To i - 1
+            If flagNum(j) = flagNum(i) Then dup = True
+        Next j
+        If Not dup Then nFlagged = nFlagged + 1
+    Next i
+
+    ' Search-number order, as numbers (10 after 9); the name settles a tie.
+    For i = 2 To nKeep
+        t = keepNum(i)
+        ts = keepName(i)
+        j = i - 1
+        Do While j >= 1
+            If keepNum(j) = t Then
+                goesFirst = (StrComp(ts, keepName(j), vbTextCompare) < 0)
+            ElseIf MERGE_ALL_HIGHEST_FIRST Then
+                goesFirst = (t > keepNum(j))
+            Else
+                goesFirst = (t < keepNum(j))
+            End If
+            If Not goesFirst Then Exit Do
+            keepNum(j + 1) = keepNum(j)
+            keepName(j + 1) = keepName(j)
+            j = j - 1
+        Loop
+        keepNum(j + 1) = t
+        keepName(j + 1) = ts
+    Next i
+    For i = 1 To nKeep
+        picked.Add keepName(i)
+    Next i
+    Set MergeAllPick = picked
+End Function
+
+' A part of a merged PDF's name as the one-entity merge writes it: line
+' breaks as spaces (Module10), ": " as "_" (the flow's ":\s" rule), and
+' anything else a file name can't hold as "_" (the one-entity merge
+' stopped on those).
+Private Function MergeNamePart(ByVal s As String) As String
+    Dim i As Long, c As Long, out As String
+    s = Replace(Replace(Replace(Trim$(s), vbCrLf, " "), vbLf, " "), vbCr, " ")
+    s = Replace(Replace(Replace(s, ": ", "_"), ":" & vbTab, "_"), ":" & ChrW$(160), "_")
+    For i = 1 To Len(s)
+        c = AscW(Mid$(s, i, 1)) And &HFFFF&
+        If c < 32 Or InStr("\/:*?""<>|", Mid$(s, i, 1)) > 0 Then
+            out = out & "_"
+        Else
+            out = out & Mid$(s, i, 1)
+        End If
+    Next i
+    MergeNamePart = out
+End Function
+
+' The case folder <Desktop>\<ECM> holding OSDD Searches, on whichever
+' Desktop this PC's search saved to: OneDrive's (the search's first
+' choice), the one Windows reports, or the profile's own. "" when none
+' has it.
+Private Function OsddCaseFolder(ByVal ecmName As String) As String
+    Dim FSO As Object, cands As New Collection, p As Variant, d As String, prof As String
+    If ecmName = "" Then Exit Function
+    Set FSO = CreateObject("Scripting.FileSystemObject")
+    prof = Environ$("USERPROFILE")
+    On Error Resume Next
+    cands.Add Environ$("OneDriveCommercial") & "\Desktop"
+    d = Dir$(prof & "\OneDrive*", vbDirectory)
+    Do While d <> ""
+        cands.Add prof & "\" & d & "\Desktop"
+        d = Dir$()
+    Loop
+    cands.Add Environ$("OneDrive") & "\Desktop"
+    cands.Add CStr(CreateObject("WScript.Shell").SpecialFolders("Desktop"))
+    cands.Add prof & "\Desktop"
+    On Error GoTo 0
+    For Each p In cands
+        If Len(p) > 9 Then
+            If FSO.FolderExists(p & "\" & ecmName & "\OSDD Searches") Then
+                OsddCaseFolder = p & "\" & ecmName
+                Exit Function
+            End If
+        End If
+    Next p
+End Function
+
+' The case folder picked by hand when it isn't on a Desktop: the folder
+' holding OSDD Searches (OSDD Searches itself will do). "" when cancelled.
+Private Function PickOsddCaseFolder() As String
+    Dim p As String
+    With Application.FileDialog(4)                    ' msoFileDialogFolderPicker
+        .Title = "PDF Merge - the case folder (the one holding OSDD Searches)"
+        If .Show <> -1 Then Exit Function
+        p = .SelectedItems(1)
+    End With
+    If Right$(p, 1) = "\" Then p = Left$(p, Len(p) - 1)
+    If StrComp(Mid$(p, InStrRev(p, "\") + 1), "OSDD Searches", vbTextCompare) = 0 Then
+        p = Left$(p, InStrRev(p, "\") - 1)
+    End If
+    If CreateObject("Scripting.FileSystemObject").FolderExists(p & "\OSDD Searches") Then
+        PickOsddCaseFolder = p
+    Else
+        MsgBox "That folder has no OSDD Searches folder in it.", vbExclamation, "PDF Merge"
+    End If
+End Function
+
+' A job file for the flow, UTF-8 without the byte-order mark - nothing
+' hidden in front of its first line.
+Private Sub MergeAllWriteJob(ByVal path As String, ByVal body As String)
+    Dim txt As Object, outStream As Object
+    Set txt = CreateObject("ADODB.Stream")
+    txt.Type = 2
+    txt.Charset = "utf-8"
+    txt.Open
+    txt.WriteText body
+    txt.Position = 0
+    txt.Type = 1                                      ' bytes, past the 3-byte mark
+    txt.Position = 3
+    Set outStream = CreateObject("ADODB.Stream")
+    outStream.Type = 1
+    outStream.Open
+    txt.CopyTo outStream
+    outStream.SaveToFile path, 2                      ' overwrite
+    outStream.Close
+    txt.Close
 End Sub

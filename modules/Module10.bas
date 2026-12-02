@@ -1,5 +1,6 @@
 Attribute VB_Name = "Module10"
 Sub Trigger_PAD_Merge_Flow()
+If Module2.PdfMergeAllStart() Then Exit Sub   ' every entity at once (Module2 v4.12)
 Dim padRunURL As String
 Dim wsSettings As Worksheet, wsHome As Worksheet
 Dim ECM As String, alert As String, entity As String
