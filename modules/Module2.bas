@@ -337,6 +337,12 @@ Private Const HUMAN_SOLVE_COOLDOWN_SEC As Long = 30      ' min gap between solve
 ' fixed 3s wait and forced close (HUMAN_SOLVE_FLUSH_SEC) lost anything
 ' done in the windows less than 30s before it.
 Private Const SOLVE_CLOSE_WAIT_SEC As Long = 35
+' The solve windows (v4.10): how long the headless Edge just ended gets to
+' be gone before they open - an Edge started on a profile whose last Edge
+' is still exiting opens no window - and how long each window gets to show
+' before a missing one is opened once more.
+Private Const SOLVE_PROFILE_FREE_SEC As Long = 8
+Private Const SOLVE_WINDOW_WAIT_SEC As Long = 12
 ' Don't disrupt the analyst on the FIRST CAPTCHA - a lot of them clear
 ' on a plain retry (fresh Edge/cookies). Only arm the visible solve
 ' window once a task has already been retried this many times and is
@@ -519,8 +525,12 @@ Private m_circuitTripCount As Long
 '   m_humanSolvePending - a CAPTCHA hit; do the solve at the next
 '                         dispatch cycle boundary.
 '   m_lastHumanSolve    - when we last prompted, for the cooldown.
+'   m_robotWindowsOff   - no more "I'm not a robot" solve windows this
+'                         run (v4.10): the analyst saw them go straight to
+'                         Google's results.
 Private m_humanSolvePending As Boolean
 Private m_lastHumanSolve As Date
+Private m_robotWindowsOff As Boolean
 
 ' Privacy-page state (v4.2), reset at the start of each run.
 '   m_solveForConsent  - the pending solve is for the privacy page.
@@ -632,6 +642,7 @@ m_postSolveOn = False
 m_postSolveDone = 0
 m_postSolveSmall = 0
 m_visibleCheckDeclined = False
+m_robotWindowsOff = False
 Set m_smallAccepted = New Collection
 ' The Edge warm-up and the Edge path (v4.5).
 m_warmStarted = False
@@ -2595,9 +2606,11 @@ If Not robotPage And smallCap > SMALL_PAGE_RETRIES Then smallCap = SMALL_PAGE_RE
 ' stops it re-prompting while a just-solved profile settles. We only
 ' arm once this task has already been retried HUMAN_SOLVE_RETRY_THRESHOLD
 ' times and is STILL blocked - a first-hit CAPTCHA that clears on retry
-' never opens the disruptive visible window.
+' never opens the disruptive visible window. Not again this run once the
+' analyst has said the windows went straight to Google's results (v4.10).
 If CAPTCHA_HUMAN_SOLVE_ENABLED And ROBOT_SOLVE_WINDOWS_ENABLED And robotPage _
-And Not m_humanSolvePending And retriesUsed(i) >= HUMAN_SOLVE_RETRY_THRESHOLD Then
+And Not m_humanSolvePending And Not m_robotWindowsOff _
+And retriesUsed(i) >= HUMAN_SOLVE_RETRY_THRESHOLD Then
 If DateDiff("s", m_lastHumanSolve, Now) > HUMAN_SOLVE_COOLDOWN_SEC Then
 m_humanSolvePending = True
 ' The solve windows open this search (v4.3), on the profile Google
@@ -2988,6 +3001,11 @@ Dim w As Long, i As Long
 ' visible Edge (can't share a --user-data-dir between two processes).
 KillEdgeWorkerProcesses -1
 SmartWait 1, True   ' let them die + release the profile locks
+' v4.10: and wait for them to be gone. An Edge started on a profile whose
+' last Edge is still exiting opens no window - it hands the address to
+' that Edge, or finds the profile in use and quits - which is how only
+' one of the two windows opened.
+WaitWorkerEdgeGone SOLVE_PROFILE_FREE_SEC, "HUMAN-SOLVE"
 
 ' 2. Requeue anything that was in flight - it was about to fail on
 ' the CAPTCHA anyway; it'll re-run after the solve.
@@ -3016,56 +3034,92 @@ If Not forConsent And Len(m_solveURL) > 0 Then solveURL = m_solveURL
 m_solveURL = ""
 Dim stampBefore() As String
 ReDim stampBefore(0 To MAX_PARALLEL - 1)
-Dim edgeExe As String, cmd As String, profilePath As String
+Application.StatusBar = "OSINT: opening browser window(s) for Google's check - wait for the box"
+Dim edgeExe As String
 edgeExe = GetEdgePath()
 For w = 0 To MAX_PARALLEL - 1
 stampBefore(w) = CookieStoreStamp(w)
-profilePath = GetWorkerProfilePath(w)
-cmd = """" & edgeExe & """" & _
-" --user-data-dir=""" & profilePath & """" & _
-" --no-first-run --no-default-browser-check --disable-sync" & _
-" --window-size=1000,800" & _
-" --window-position=" & (w * 90) & ",60" & _
-" """ & solveURL & """"
-wsh.Run cmd, 1, False   ' 1 = visible window
+OpenSolveWindow wsh, edgeExe, w, solveURL
 Next w
-SmartWait 2, True   ' let the windows open
+' v4.10: count the windows that showed - one seen once counts, even if
+' the analyst has closed it since. A profile whose window hasn't shown
+' after SOLVE_WINDOW_WAIT_SEC, with no Edge running on it at all (its Edge
+' handed the address on, or quit), gets its window opened once more; one
+' whose Edge is still starting is left to it. -1: can't tell (WMI
+' blocked). Either way the box goes up.
+Dim isOpen() As Boolean, winsOpen As Long, openedAgain As Long
+ReDim isOpen(0 To MAX_PARALLEL - 1)
+winsOpen = -1
+winsOpen = WaitSolveWindows(isOpen)
+If winsOpen >= 0 And winsOpen < MAX_PARALLEL Then
+For w = 0 To MAX_PARALLEL - 1
+If Not isOpen(w) Then
+If WorkerEdgePids(w).count = 0 Then
+OpenSolveWindow wsh, edgeExe, w, solveURL
+openedAgain = openedAgain + 1
+End If
+End If
+Next w
+LogStep "HUMAN-SOLVE: " & winsOpen & " of " & MAX_PARALLEL & " window(s) showed in " & _
+SOLVE_WINDOW_WAIT_SEC & "s - " & openedAgain & " opened again"
+If openedAgain > 0 Then winsOpen = WaitSolveWindows(isOpen)
+End If
+If winsOpen < 0 Then
+LogStep "HUMAN-SOLVE: windows opened - how many can't be told (WMI blocked)"
+Else
+LogStep "HUMAN-SOLVE: " & winsOpen & " of " & MAX_PARALLEL & " window(s) showed"
+End If
 
-' 4. Wait for the analyst. Human-paced - they accept the privacy page /
-' solve the check in each window, let the results load, close the
-' window, then click OK.
-Dim solveTitle As String, solveLead As String
+' 4. Wait for the analyst. Human-paced - they clear the check / accept the
+' privacy page in each window and let the results load; the tool closes
+' the windows itself after (step 5). v4.10: the box gives the number of
+' windows that showed. For "I'm not a robot" it asks
+' whether a check showed at all: No - the windows went straight to Google's
+' results - leaves nothing to clear in them, so no more of these windows
+' open this run; searches still blocked go to the Visible re-run.
+Dim solveTitle As String, solveLead As String, winLine As String, winWhat As String
 If forConsent Then
 solveTitle = "Google Privacy Page"
 solveLead = "Google is showing its privacy page ('Before you continue to Google') " & _
 "to the searches, in place of the results."
-Application.StatusBar = "OSINT: accept Google's privacy page in the browser window(s), close them, then click OK"
 Else
 solveTitle = "Google's 'I'm not a robot' Check"
 solveLead = "Google is stopping the searches with its 'I'm not a robot' check."
-Application.StatusBar = "OSINT: tick 'I'm not a robot' in the browser window(s), close them, then click OK"
+winWhat = ", on the blocked search"
 End If
-Dim solveMsg As String, askLinks As Boolean
-solveMsg = solveLead & vbCrLf & vbCrLf & _
-MAX_PARALLEL & " browser window(s) just opened. In EACH one:" & vbCrLf & _
+If winsOpen = 1 Then
+winLine = "A browser window just opened" & winWhat & ". In it:"
+ElseIf winsOpen > 1 Then
+winLine = winsOpen & " browser windows just opened" & winWhat & " - one for each of the " & _
+"background searches' Edge profiles, as Google checks each on its own. In each one:"
+Else
+' None seen (0), or can't tell (-1): the box goes up all the same.
+winLine = "Browser windows should have just opened" & winWhat & ". In each one:"
+End If
+Dim solveMsg As String, askLinks As Boolean, inWin As String, itThey As String
+inWin = IIf(winsOpen = 1, "in the window", "in any window")
+itThey = IIf(winsOpen = 1, "it", "they")
+solveMsg = solveLead & vbCrLf & vbCrLf & winLine & vbCrLf & _
 "  1. If 'I'm not a robot' shows, tick it and complete the check." & vbCrLf & _
 "  2. If Google's privacy page shows, accept it." & vbCrLf & _
 "  3. If Google shows 'Verifying your request', wait for the Continue button " & _
 "to turn blue, then click it. Don't refresh the page." & vbCrLf & _
-"  4. Let the results page load, then CLOSE the window - closing it is " & _
-"what saves this for the searches." & vbCrLf & _
-"A window that goes straight to Google results needs nothing - just close it."
+"  4. Let the results page load." & vbCrLf & _
+"A window already showing Google's results needs nothing." & vbCrLf & vbCrLf & _
+"No need to close the windows: the tool closes them itself once you answer, " & _
+"which saves what was done in them for the searches."
 ' Opened for link matches alone, before anything this run showed that the
 ' links mark the privacy page: the analyst's answer settles it for the
 ' rest of the run (v4.2). Yes is the default button.
 askLinks = forConsent And Not m_solveSawTitle And Not m_linksConfirmed
 m_solveSawTitle = False
+Application.StatusBar = "OSINT: clear any check in the browser window(s), then answer the box"
 If askLinks Then
 solveMsg = solveMsg & vbCrLf & vbCrLf & _
-"When the windows are closed: did Google's privacy page ('Before you continue " & _
-"to Google') show in either window?" & vbCrLf & vbCrLf & _
+"Did Google's privacy page ('Before you continue to Google') show " & inWin & "?" & _
+vbCrLf & vbCrLf & _
 "Yes - it showed, and you accepted it." & vbCrLf & _
-"No - both windows went straight to normal Google results."
+"No - " & itThey & " went straight to normal Google results."
 If TopMostMsgBox(solveMsg, solveTitle, MB_YESNO Or MB_ICONQUESTION Or MB_TOPMOST) = IDNO Then
 m_linksRefuted = True
 LogStep "HUMAN-SOLVE: analyst saw no privacy page - a link match alone is taken as " & _
@@ -3074,9 +3128,24 @@ Else
 m_linksConfirmed = True
 LogStep "HUMAN-SOLVE: analyst saw the privacy page - link matches confirmed for this run"
 End If
-Else
-TopMostMsgBox solveMsg & vbCrLf & vbCrLf & "Click OK when the windows are closed.", _
+ElseIf forConsent Then
+TopMostMsgBox solveMsg & vbCrLf & vbCrLf & "Click OK when done.", _
 solveTitle, MB_OK Or MB_ICONWARNING Or MB_TOPMOST
+Else
+solveMsg = solveMsg & vbCrLf & vbCrLf & _
+"Did a check show " & inWin & "?" & vbCrLf & vbCrLf & _
+"Yes - it showed, and you cleared it. The searches go on." & vbCrLf & _
+"No - " & itThey & " went straight to Google's results" & IIf(winsOpen < 1, ", or none opened", "") & _
+". Then there is nothing to " & _
+"clear in these windows, so they won't open again this run; searches still " & _
+"blocked are offered for a Visible re-run at the end."
+If TopMostMsgBox(solveMsg, solveTitle, MB_YESNO Or MB_ICONQUESTION Or MB_TOPMOST) = IDNO Then
+m_robotWindowsOff = True
+LogStep "HUMAN-SOLVE: analyst saw no check - the windows went straight to results; " & _
+"no more 'I'm not a robot' windows this run"
+Else
+LogStep "HUMAN-SOLVE: analyst cleared the check"
+End If
 End If
 
 ' 5. Let Edge close normally so it writes the cookies (the privacy page
@@ -3103,7 +3172,7 @@ m_postSolveOn = True
 m_postSolveDone = 0
 m_postSolveSmall = 0
 
-LogStep "HUMAN-SOLVE: analyst confirmed - resuming (in-flight tasks requeued)"
+LogStep "HUMAN-SOLVE: resuming (in-flight tasks requeued)"
 Application.StatusBar = "OSINT: resuming searches..."
 On Error GoTo 0
 End Sub
@@ -3359,9 +3428,10 @@ End Sub
 ' run, are closed through these instead.
 
 ' Process ids of every msedge.exe running on a worker profile (visible or
-' headless). One WMI query, about a second: used around the solve windows
-' and at the start of a run, never per search.
-Private Function WorkerEdgePids() As Collection
+' headless) - or on worker workerIdx's only (v4.10). One WMI query, about a
+' second: used around the solve windows and at the start of a run, never
+' per search.
+Private Function WorkerEdgePids(Optional ByVal workerIdx As Long = -1) As Collection
 Dim pids As New Collection
 Dim wmi As Object, procs As Object, p As Object
 Dim cmdLine As String, k As Long
@@ -3376,9 +3446,11 @@ For Each p In procs
 cmdLine = ""
 cmdLine = CStr(p.CommandLine)
 For k = 0 To MAX_PARALLEL - 1
+If workerIdx < 0 Or k = workerIdx Then
 If InStr(1, cmdLine, GetWorkerProfileName(k), vbTextCompare) > 0 Then
 pids.Add CLng(p.ProcessId)
 Exit For
+End If
 End If
 Next k
 Next p
@@ -3451,6 +3523,121 @@ LogStep tag & ": " & pids.count & " worker Edge process(es) still running after 
 limitSec & "s - ended by force"
 End If
 End Sub
+
+' Waits up to maxSec for every worker Edge process to be gone, then ends
+' what is left by force (v4.10). An Edge started on a profile whose last
+' Edge hasn't finished exiting opens no window: it hands its address to
+' that Edge, or finds the profile in use and quits.
+Private Sub WaitWorkerEdgeGone(ByVal maxSec As Long, ByVal tag As String)
+Dim startT As Date, pids As Collection
+On Error Resume Next
+startT = Now
+Set pids = WorkerEdgePids()
+If pids.count = 0 Then Exit Sub
+Do
+SmartWait 1, True
+Set pids = WorkerEdgePids()
+If pids.count = 0 Then
+LogStep tag & ": worker Edge gone after " & DateDiff("s", startT, Now) & "s"
+Exit Sub
+End If
+Loop While DateDiff("s", startT, Now) < maxSec
+KillEdgeWorkerProcesses -1
+SmartWait 1, True
+LogStep tag & ": " & pids.count & " worker Edge process(es) still running after " & _
+maxSec & "s - ended by force again"
+End Sub
+
+' Opens worker w's profile as a visible Edge window at url: a solve window
+' (v4.10, from DoHumanCaptchaSolve). Edge is asked not to offer "Restore
+' pages" in it - the headless Edge ended by force before it leaves the
+' profile marked as closed unexpectedly.
+Private Sub OpenSolveWindow(wsh As Object, ByVal edgeExe As String, ByVal w As Long, _
+ByVal url As String)
+On Error Resume Next
+wsh.Run """" & edgeExe & """" & _
+" --user-data-dir=""" & GetWorkerProfilePath(w) & """" & _
+" --no-first-run --no-default-browser-check --disable-sync --hide-crash-restore-bubble" & _
+" --window-size=1000,800" & _
+" --window-position=" & (w * 90) & ",60" & _
+" """ & url & """", 1, False   ' 1 = visible window
+If Err.Number <> 0 Then
+LogStep "HUMAN-SOLVE: w" & w & " window couldn't be started (error " & Err.Number & ")"
+End If
+End Sub
+
+' Waits up to SOLVE_WINDOW_WAIT_SEC for each worker's solve window to show
+' (v4.10). isOpen(w) is set once w's window has been seen and stays set, so
+' a window the analyst closes early still counts. Returns how many have
+' shown; -1 when it can't tell (WMI blocked).
+Private Function WaitSolveWindows(ByRef isOpen() As Boolean) As Long
+Dim startT As Date, k As Long
+startT = Now
+Do
+SmartWait 1, True
+k = WorkerWindowsOpen(isOpen)
+If k < 0 Or k >= MAX_PARALLEL Then Exit Do
+If DateDiff("s", startT, Now) >= SOLVE_WINDOW_WAIT_SEC Then Exit Do
+Loop
+WaitSolveWindows = k
+End Function
+
+' Marks the worker profiles that have a visible Edge window (v4.10):
+' isOpen(w) - dimensioned 0 To MAX_PARALLEL - 1 by the caller - is set for
+' each, and left set from earlier calls. Returns how many are set; -1 when
+' it can't tell (WMI blocked). One WMI query maps each worker Edge process
+' to its profile; the visible top-level Edge windows are then matched to
+' those processes.
+Private Function WorkerWindowsOpen(ByRef isOpen() As Boolean) As Long
+#If VBA7 Then
+Dim h As LongPtr
+#Else
+Dim h As Long
+#End If
+Dim wmi As Object, procs As Object, p As Object
+Dim pidList(0 To 255) As Long, pidWorker(0 To 255) As Long, pidCount As Long
+Dim cmdLine As String, k As Long, pid As Long, j As Long, opened As Long, guard As Long
+WorkerWindowsOpen = -1
+On Error Resume Next
+Set wmi = GetObject("winmgmts:\\.\root\cimv2")
+If wmi Is Nothing Then Exit Function
+Set procs = wmi.ExecQuery( _
+"SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name = 'msedge.exe'")
+If procs Is Nothing Then Exit Function
+For Each p In procs
+cmdLine = ""
+cmdLine = CStr(p.CommandLine)
+For k = 0 To MAX_PARALLEL - 1
+If InStr(1, cmdLine, GetWorkerProfileName(k), vbTextCompare) > 0 Then
+If pidCount <= 255 Then
+pidList(pidCount) = CLng(p.ProcessId)
+pidWorker(pidCount) = k
+pidCount = pidCount + 1
+End If
+Exit For
+End If
+Next k
+Next p
+h = FindWindowEx(0, 0, "Chrome_WidgetWin_1", vbNullString)
+Do While h <> 0 And guard < 1000
+guard = guard + 1
+If IsWindowVisible(h) <> 0 Then
+pid = 0
+GetWindowThreadProcessId h, pid
+For j = 0 To pidCount - 1
+If pidList(j) = pid Then
+isOpen(pidWorker(j)) = True
+Exit For
+End If
+Next j
+End If
+h = FindWindowEx(0, h, "Chrome_WidgetWin_1", vbNullString)
+Loop
+For k = 0 To MAX_PARALLEL - 1
+If isOpen(k) Then opened = opened + 1
+Next k
+WorkerWindowsOpen = opened
+End Function
 
 ' A worker profile's cookie file - size and time saved - for the log
 ' around the solve windows: did what was done there reach the disk?

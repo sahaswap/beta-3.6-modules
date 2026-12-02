@@ -156,12 +156,13 @@ Sub InstallUpdate()
     Application.OnTime Now + TimeSerial(0, 0, 2), "'" & ThisWorkbook.Name & "'!InstallUpdate_Step2"
     MsgBox "Step 1 of 2 done - the code:" & vbCrLf & log & vbCrLf & _
         "Backups of what was replaced: " & bakDir & vbCrLf & vbCrLf & _
-        "Click OK and step 2 lays out Sheet1.", vbInformation, "Install Update"
+        "Click OK and step 2 lays out Sheet1 - about a minute, with a note in the status bar; " & _
+        "Excel may look busy until its box shows.", vbInformation + vbSystemModal, "Install Update"
     Exit Sub
 
 Fail:
     MsgBox "Install stopped: error " & Err.Number & ": " & Err.Description & vbCrLf & vbCrLf & _
-        "Done so far:" & vbCrLf & log, vbExclamation, "Install Update"
+        "Done so far:" & vbCrLf & log, vbExclamation + vbSystemModal, "Install Update"
 End Sub
 
 ' A clean copy of a module file to import, in the TEMP folder: Windows
@@ -572,6 +573,7 @@ Public Sub InstallUpdate_Step2()
     Dim key As String, evts As Boolean, wbProt As Boolean, stepName As String
     Dim pickerErr As String, errNum As Long, errDesc As String, tagNote As String
     Dim keepIn As Boolean, kept(0 To 5) As Variant, inRows As Variant
+    Dim scr As Boolean, calcMode As Long
 
     Set ws = ThisWorkbook.Sheets("Sheet1")
 
@@ -588,6 +590,18 @@ Public Sub InstallUpdate_Step2()
 
     evts = Application.EnableEvents
     Application.EnableEvents = False
+    ' The layout and the Search Matrix's formulas are thousands of changes.
+    ' With the screen redrawn and the workbook recalculated after each one,
+    ' Excel showed "Not Responding" while it worked: both wait until the
+    ' theme step below, and the status bar says what is going on.
+    scr = Application.ScreenUpdating
+    calcMode = xlCalculationAutomatic
+    On Error Resume Next
+    calcMode = Application.Calculation
+    Application.ScreenUpdating = False
+    Application.Calculation = xlCalculationManual
+    Application.StatusBar = "Install Update step 2: laying out Sheet1 and the Search Matrix " & _
+        "- about a minute..."
     On Error GoTo Fail
     stepName = "unprotecting Sheet1"
     wbProt = ThisWorkbook.ProtectStructure
@@ -805,6 +819,9 @@ Public Sub InstallUpdate_Step2()
     ws.Protect Password:=PWD
     If wbProt Then ThisWorkbook.Protect Password:=PWD, Structure:=True, Windows:=False
     Application.EnableEvents = evts
+    Application.Calculation = calcMode
+    Application.ScreenUpdating = scr
+    Application.StatusBar = "Install Update step 2: applying the theme..."
 
     ' The current theme again. The theme manager first puts the sidebar
     ' back in its 3.6.1 places and copies the tables' banner shapes over the
@@ -816,6 +833,7 @@ Public Sub InstallUpdate_Step2()
     Application.Run "StyleOsddInputs"
     Application.Run "RefreshOsddMatrix"
     Application.Run "FitSheet1ToWindow"
+    Application.StatusBar = False
     On Error GoTo 0
 
     MsgBox "Step 2 of 2 done - Sheet1: OSDD inputs beside the customer (row 14) and each counterparty " & _
@@ -832,7 +850,7 @@ Public Sub InstallUpdate_Step2()
         tagNote & vbCrLf & vbCrLf & _
         IIf(pickerErr = "", "", "(The hidden theme list couldn't be set: " & pickerErr & ")" & vbCrLf & vbCrLf) & _
         "Now: Debug > Compile VBAProject, save the workbook, and delete modInstallUpdate.", _
-        vbInformation, "Install Update"
+        vbInformation + vbSystemModal, "Install Update"
     Exit Sub
 
 Fail:
@@ -840,12 +858,15 @@ Fail:
     errNum = Err.Number: errDesc = Err.Description
     Application.EnableEvents = evts
     On Error Resume Next
+    Application.Calculation = calcMode
+    Application.ScreenUpdating = scr
+    Application.StatusBar = False
     ws.Protect Password:=PWD
     If wbProt Then ThisWorkbook.Protect Password:=PWD, Structure:=True, Windows:=False
     MsgBox "Sheet1 layout stopped while " & stepName & ":" & vbCrLf & vbCrLf & _
         "Error " & errNum & ": " & errDesc & vbCrLf & vbCrLf & _
         "Run InstallUpdate_Step2 again once that's sorted (it's safe to re-run).", _
-        vbExclamation, "Install Update"
+        vbExclamation + vbSystemModal, "Install Update"
 End Sub
 
 ' Search Matrix rebuilt as one 13-row block per entity - the customer,
