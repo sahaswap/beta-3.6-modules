@@ -567,9 +567,10 @@ Private m_postSolveOn As Boolean
 Private m_postSolveDone As Long
 Private m_postSolveSmall As Long
 Private m_visibleCheckDeclined As Boolean
-' Small pages the analyst kept as the result in Visible mode (v4.4) - Google
-' found little or nothing for the search. Keyed by lower-case path, this
-' run only; TaskHasGoodResult and the final sweep take them as results.
+' Small pages - or, since v4.9, ones with no results page in them - the
+' analyst kept as the result in Visible mode (v4.4): Google found little or
+' nothing for the search. Keyed by lower-case path, this run only;
+' TaskHasGoodResult and the final sweep take them as results.
 Private m_smallAccepted As Collection
 ' Searches flagged this run as a small page that isn't the robot page
 ' (v4.5), by lower-case path: the rescue pass leaves them for the Visible
@@ -924,8 +925,8 @@ CAPTCHA_FLAG_SUFFIX & "' or '" & CONSENT_FLAG_SUFFIX & "' tag." & vbCrLf & vbCrL
 "move the mouse as soon as you see it and the tool stops before saving and asks " & _
 "you to clear it (click Continue, or tick 'I'm not a robot'). If Edge's print box " & _
 "is already open, close it with its Cancel button, not ESC (ESC stops the run). It " & _
-"also asks when a saved page comes out small. Ones that succeed are saved under the " & _
-"normal name and their flagged files are deleted.", _
+"also asks when a saved page comes out small or without results. Ones that succeed " & _
+"are saved under the normal name and their flagged files are deleted.", _
 "Finish Blocked Searches?", MB_YESNO Or MB_ICONQUESTION Or MB_TOPMOST)
 
 If rescueResp = IDYES Then
@@ -989,10 +990,11 @@ End If
 ' under a clean name. Whatever route produced it - a rescue that cleared
 ' the flag, anything - any expected output still under CAPTCHA_SIZE_HINT
 ' (and not kept by the analyst in Visible mode) gets the _CAPTCHA_UNRESOLVED
-' suffix here, so a 71 KB block page can't pass as a real result.
+' suffix here, so a 71 KB block page can't pass as a real result - nor,
+' since v4.9, a full-size page with no Google results page in it.
 If Not allTasks Is Nothing Then
 Dim swT As Long, swTask As Variant, swSave As String, swFlag As String, swept As Long, unflagged As Long
-Dim swCFlag As String, swConsent As Boolean, sweptConsent As Long
+Dim swCFlag As String, swConsent As Boolean, sweptConsent As Long, swCheck As Boolean
 For swT = 1 To allTasks.count
 swTask = allTasks(swT)
 swSave = CStr(swTask(1))
@@ -1004,7 +1006,10 @@ If Dir(swSave) <> "" Then
 ' for (v4.2) - worked out first, so an error can't land in a branch.
 swConsent = False
 swConsent = PdfIsConsentPage(swSave)
-If FileLen(swSave) < CAPTCHA_SIZE_HINT And Not SmallResultAccepted(swSave) Then
+' A full-size page with no Google results page in it is flagged too (v4.9).
+swCheck = False
+If Not swConsent Then swCheck = PdfIsCheckPage(swSave)
+If (FileLen(swSave) < CAPTCHA_SIZE_HINT Or swCheck) And Not SmallResultAccepted(swSave) Then
 ' Small/blocked page left under a clean name -> flag it (unless the
 ' analyst kept it as the result in Visible mode this run, v4.4).
 If Dir(swFlag) <> "" Then Kill swFlag   ' replace any stale flag file
@@ -1031,7 +1036,7 @@ End If
 On Error GoTo ErrorHandler
 Next swT
 If swept > 0 Or sweptConsent > 0 Or unflagged > 0 Then LogStep "SAFETY SWEEP: flagged " & swept & _
-" CAPTCHA-size file(s) and " & sweptConsent & " privacy page(s) under a clean name; cleared " & _
+" small or check-page file(s) and " & sweptConsent & " privacy page(s) under a clean name; cleared " & _
 unflagged & " stale flag(s) where a clean full-size result exists"
 End If
 
@@ -2000,6 +2005,9 @@ If Dir(savePath) = "" Then GoTo NotGood
 If FileLen(savePath) < CAPTCHA_SIZE_HINT And Not SmallResultAccepted(savePath) Then GoTo NotGood
 ' Google's privacy page is about as big as a results page (v4.2).
 If PdfIsConsentPage(savePath) Then GoTo NotGood
+' Nor is a page with no Google results page in it, whatever its size -
+' Google's "Verifying your request" page can print over 100 KB (v4.9).
+If PdfIsCheckPage(savePath) And Not SmallResultAccepted(savePath) Then GoTo NotGood
 
 ' A full-size PDF (>= CAPTCHA_SIZE_HINT) at the expected name IS a real
 ' result - the search succeeded. A leftover _CAPTCHA_UNRESOLVED sidecar
@@ -2460,6 +2468,11 @@ stableHits(i) = 0
 End If
 
 If stableHits(i) < 1 Then GoTo ContinuePollingTask
+' Not yet ending in "%%EOF": Edge is still writing it, and a part-written
+' PDF has none of its links yet - it would look like a check page (v4.9).
+If Not PdfFileComplete(pth(i)) Then
+If stableHits(i) < 10 Then GoTo ContinuePollingTask
+End If
 
 ' Google's privacy page ("Before you continue to Google") prints about
 ' as big as a results page, so the size test below can't catch it -
@@ -2555,8 +2568,13 @@ End If
 ' growing backoff (so we don't hammer Google right back
 ' into the same block), or we've burned every attempt and
 ' flag the file for a human instead of quietly reporting
-' it as a good result.
-If sz < CAPTCHA_SIZE_HINT Then
+' it as a good result. A full-size PDF with no Google results
+' page in it - "Verifying your request" can print over 100 KB -
+' goes the same way (v4.9).
+Dim checkPage As Boolean
+checkPage = False
+If sz >= CAPTCHA_SIZE_HINT Then checkPage = PdfIsCheckPage(pth(i))
+If sz < CAPTCHA_SIZE_HINT Or checkPage Then
 ' Is it Google's "I'm not a robot" page (v4.4)? Read from the PDF's title:
 ' only that page opens the solve windows. Every other small page opened
 ' them for nothing - the analyst found no check in them.
@@ -2619,7 +2637,8 @@ backoffSec = 0
 End If
 nextLaunchT(i) = DateAdd("s", CDbl(backoffSec), Now)
 
-LogStep "  TASK retry [" & i & "/" & n & "] CAPTCHA-size " & sz & _
+LogStep "  TASK retry [" & i & "/" & n & "] " & _
+IIf(checkPage, "no results page in it, ", "CAPTCHA-size ") & sz & _
 "B" & IIf(robotPage, " ('I'm not a robot' page)", " (no robot check, by its title)") & _
 " - requeued (attempt " & (retriesUsed(i) + 1) & "/" & (smallCap + 1) & _
 "), backing off " & Format(backoffSec, "0.0") & "s before relaunch"
@@ -2659,7 +2678,7 @@ m_captchaFlaggedCount = m_captchaFlaggedCount + 1
 
 LogStep "  TASK CAPTCHA-EXHAUSTED [" & i & "/" & n & "] w" & wk(i) & _
 " after " & (retriesUsed(i) + 1) & " attempt(s), last size=" & sz & _
-"B" & IIf(robotPage, " ('I'm not a robot' page)", _
+"B" & IIf(checkPage, ", no results page in it", "") & IIf(robotPage, " ('I'm not a robot' page)", _
 " (no robot check, by its title - left for the Visible re-run)") & _
 " - flagged as '" & flagPath & "' (NOT counted as success) - [" & _
 lbl(i) & "] " & dsc(i)
@@ -3728,6 +3747,183 @@ ev = PdfPrivacyEvidence(pdfPath, titleHit)
 PdfIsConsentPage = EvidenceIsPrivacyPage(ev, titleHit)
 End Function
 
+' True when a saved PDF holds no Google results page (v4.9): no link to a
+' search result and none of Google's search tabs (Images, Videos, News...).
+' Google's "Verifying your request" page sits under the results page's
+' search box with no tabs, and can print over 100 KB (dark mode, background
+' graphics) - it was passing the size test; its "I'm not a robot" page has
+' no links at all. A page Google found nothing for ("did not match any
+' documents", or an empty page 2) still has its tabs, so it isn't one.
+' False when the file can't be read, or wasn't written by Edge's own PDF
+' writer - Microsoft Print to PDF writes no links into the file, so such a
+' PDF is judged by its size alone, as before.
+Private Function PdfIsCheckPage(ByVal pdfPath As String) As Boolean
+    Dim b() As Byte, resultLinks As Long, tabLinks As Long
+    On Error GoTo Done
+    If Not ReadFileBytes(pdfPath, b) Then Exit Function
+    If Not PdfFromEdgeWriter(b) Then Exit Function
+    PdfLinkCounts b, resultLinks, tabLinks, True
+    PdfIsCheckPage = (resultLinks = 0 And tabLinks = 0)
+Done:
+End Function
+
+' True when PDF bytes come from Edge's own PDF writer (Skia, as in Chrome):
+' the headless searches and Edge's "Save as PDF" (v4.9). Only those carry
+' the page's links.
+Private Function PdfFromEdgeWriter(ByRef b() As Byte) As Boolean
+    Dim s As String
+    s = b
+    PdfFromEdgeWriter = (InStrB(1, s, StrConv("/Producer (Skia/PDF", vbFromUnicode)) > 0)
+End Function
+
+' Counts the links in PDF bytes ("/URI (...)", as Edge writes them) that go
+' to a search result and those that are Google's search tabs (v4.9).
+' stopAtFirst: stop at the first of either - enough to know it is a results
+' page. A tab's address holds the whole search (500+ characters), so each
+' address is read to its closing ")", however long.
+Private Sub PdfLinkCounts(ByRef b() As Byte, ByRef resultLinks As Long, ByRef tabLinks As Long, _
+    Optional ByVal stopAtFirst As Boolean = False)
+    Dim s As String, pat As String, p As Long, q As Long, e As Long, k As Long, url As String
+    resultLinks = 0
+    tabLinks = 0
+    s = b
+    pat = StrConv("/URI (", vbFromUnicode)
+    p = InStrB(1, s, pat)
+    Do While p > 0
+        q = p + LenB(pat)
+        ' The closing ")": the first one not escaped with a backslash.
+        e = q
+        Do
+            e = InStrB(e, s, ChrB$(41))
+            If e = 0 Then Exit Sub
+            k = e - 1
+            Do While k >= q
+                If b(k - 1) <> 92 Then Exit Do
+                k = k - 1
+            Loop
+            If ((e - 1 - k) Mod 2) = 0 Then Exit Do
+            e = e + 1
+        Loop
+        If e - q <= 16384 Then
+            url = StrConv(MidB$(s, q, e - q), vbUnicode)
+            If InStr(url, "\") > 0 Then url = PdfUnescape(url)
+            If IsResultUrl(url) Then
+                resultLinks = resultLinks + 1
+            ElseIf IsSearchTabUrl(url) Then
+                tabLinks = tabLinks + 1
+            End If
+            If stopAtFirst And resultLinks + tabLinks > 0 Then Exit Sub
+        End If
+        p = InStrB(e + 1, s, pat)
+    Loop
+End Sub
+
+' A PDF string's text without its backslash escapes ("\)" -> ")").
+Private Function PdfUnescape(ByVal s As String) As String
+    Dim i As Long, c As String, plain As String
+    i = 1
+    Do While i <= Len(s)
+        c = Mid$(s, i, 1)
+        If c = "\" And i < Len(s) Then
+            i = i + 1
+            c = Mid$(s, i, 1)
+        End If
+        plain = plain & c
+        i = i + 1
+    Loop
+    PdfUnescape = plain
+End Function
+
+' An http(s) address split into its host and the rest ("/path?query"), both
+' lower case; False when it isn't one (v4.9).
+Private Function SplitHttpUrl(ByVal url As String, ByRef host As String, ByRef rest As String) As Boolean
+    Dim low As String, p As Long
+    low = LCase$(url)
+    If Left$(low, 8) = "https://" Then
+        low = Mid$(low, 9)
+    ElseIf Left$(low, 7) = "http://" Then
+        low = Mid$(low, 8)
+    Else
+        Exit Function
+    End If
+    p = InStr(low, "/")
+    If p > 0 Then
+        host = Left$(low, p - 1)
+        rest = Mid$(low, p)
+    Else
+        host = low
+        rest = ""
+    End If
+    SplitHttpUrl = (host <> "")
+End Function
+
+' A link to a search result: http(s) to a host that isn't Google's own, or
+' Google's "/url?" redirect to one (v4.9).
+Private Function IsResultUrl(ByVal url As String) As Boolean
+    Dim host As String, rest As String
+    If Not SplitHttpUrl(url, host, rest) Then Exit Function
+    If IsGoogleHost(host) Then
+        IsResultUrl = (Left$(rest, 5) = "/url?")
+    Else
+        IsResultUrl = True
+    End If
+End Function
+
+' One of Google's search tabs (Images, Videos, News...): a link to Google's
+' own /search with a tab setting, udm= or tbm= (v4.9). A results page has
+' them even when Google found nothing; the "Verifying your request" page
+' doesn't. Links back to the same search - page numbers, the Google logo,
+' Sign in - carry no tab setting, so they don't count.
+Private Function IsSearchTabUrl(ByVal url As String) As Boolean
+    Dim host As String, rest As String
+    If Not SplitHttpUrl(url, host, rest) Then Exit Function
+    If Not IsGoogleHost(host) Then Exit Function
+    If Left$(rest, 8) <> "/search?" Then Exit Function
+    rest = "&" & Mid$(rest, 9)
+    IsSearchTabUrl = (InStr(rest, "&udm=") > 0 Or InStr(rest, "&tbm=") > 0)
+End Function
+
+' True when a PDF ends with its "%%EOF" mark - Edge has finished writing it
+' (v4.9). Only the last 1 KB is read.
+Private Function PdfFileComplete(ByVal path As String) As Boolean
+    Dim f As Integer, n As Long, k As Long, b() As Byte, s As String
+    On Error GoTo CannotRead
+    f = FreeFile
+    Open path For Binary Access Read Shared As #f
+    n = LOF(f)
+    If n > 0 Then
+        k = 1024
+        If k > n Then k = n
+        ReDim b(0 To k - 1)
+        Get #f, n - k + 1, b
+        s = b
+        PdfFileComplete = (InStrB(1, s, StrConv("%%EOF", vbFromUnicode)) > 0)
+    End If
+    Close #f
+    f = 0
+    Exit Function
+CannotRead:
+    Resume CloseUp
+CloseUp:
+    On Error Resume Next
+    If f <> 0 Then Close #f
+    PdfFileComplete = False
+End Function
+
+' Google's own sites (v4.9): google.<tld> and its sub-sites (www, accounts,
+' support, policies, consent, maps...), the .google domain, and the hosts its
+' pages load from. YouTube isn't one - a video is a result.
+Private Function IsGoogleHost(ByVal host As String) As Boolean
+    Dim p As Long
+    p = InStr(host, ":")
+    If p > 0 Then host = Left$(host, p - 1)
+    If Left$(host, 4) = "www." Then host = Mid$(host, 5)
+    IsGoogleHost = (Left$(host, 7) = "google." Or InStr(host, ".google.") > 0 Or host = "google" Or _
+        Right$(host, 7) = ".google" Or Right$(host, 11) = "gstatic.com" Or _
+        Right$(host, 21) = "googleusercontent.com" Or Right$(host, 14) = "googleapis.com" Or _
+        host = "g.co" Or host = "goo.gl")
+End Function
+
 ' Pages in a PDF: the largest "/Count n" in it (the page tree's total).
 Private Function PdfPageCount(ByRef b() As Byte) As Long
 Dim s As String, pat As String, p As Long, q As Long, v As Long, best As Long
@@ -3839,8 +4035,14 @@ End Function
 ' The searches check every PDF themselves; this shows what that check
 ' finds in an OSDD Searches folder already on disk: which PDFs carry
 ' Google's privacy page's title or links ("Before you continue to
-' Google"), with a count for each kind of search. Read-only: nothing is
-' renamed, moved or deleted.
+' Google"), which look like its check pages - "Verifying your request" or
+' "I'm not a robot", no results page in them (v4.9) - and which are small,
+' with a count for each kind of search. A check page under a normal name
+' passed as a result before v4.9. Each file listed shows its links to
+' results and to Google's search tabs, so a page listed wrongly can be
+' told apart; a PDF not from Edge's own PDF writer has no links to read
+' and is listed as printed another way. Only counts go to the log, no file
+' names. Read-only: nothing is renamed, moved or deleted.
 '==================================================================
 Public Sub CheckSearchPdfsForPrivacyPage()
 Dim desk As String, ecm As String, startAt As String, folder As String
@@ -3848,6 +4050,9 @@ Dim pdfNames As New Collection, fn As String, k As Long, j As Long
 Dim b() As Byte, mk As String, kind As String, sizeKb As Long, pageCount As Long, links As String
 Dim kindName() As String, kindAll() As Long, kindHit() As Long, kindCount As Long, idx As Long
 Dim hits As Long, hitLines As String, report As String
+Dim resultLinks As Long, tabLinks As Long, verdict As String, flagged As Boolean, readOK As Boolean
+Dim kindCheck() As Long, checkHits As Long, checkClean As Long, smallHits As Long, listed As Long
+Dim otherHits As Long
 
 On Error GoTo Fail
 desk = Environ$("USERPROFILE") & "\OneDrive - Community Federal Savings Bank\Desktop"
@@ -3876,13 +4081,14 @@ pdfNames.Add fn
 fn = Dir()
 Loop
 If pdfNames.count = 0 Then
-MsgBox "There are no PDFs in:" & vbCrLf & folder, vbInformation, "Privacy Page Check"
+MsgBox "There are no PDFs in:" & vbCrLf & folder, vbInformation, "Search PDF Check"
 Exit Sub
 End If
 
 ReDim kindName(1 To pdfNames.count)
 ReDim kindAll(1 To pdfNames.count)
 ReDim kindHit(1 To pdfNames.count)
+ReDim kindCheck(1 To pdfNames.count)
 For k = 1 To pdfNames.count
 fn = CStr(pdfNames(k))
 kind = SearchKindOf(fn)
@@ -3902,44 +4108,78 @@ kindAll(idx) = kindAll(idx) + 1
 
 mk = ""
 pageCount = 0
-If ReadFileBytes(folder & "\" & fn, b) Then
+resultLinks = 0
+tabLinks = 0
+readOK = ReadFileBytes(folder & "\" & fn, b)
+If readOK Then
 links = ConsentMarkersIn(b)
 If TitleIsPrivacyPage(PdfTitleOf(b)) Then mk = "title"
 If links <> "" Then mk = mk & IIf(mk = "", "", " + ") & "links: " & links
 pageCount = PdfPageCount(b)
+PdfLinkCounts b, resultLinks, tabLinks
 End If
 sizeKb = (FileLen(folder & "\" & fn) + 1023) \ 1024
-If mk <> "" Then
+flagged = (InStr(1, fn, CAPTCHA_FLAG_SUFFIX, vbTextCompare) > 0 Or _
+InStr(1, fn, CONSENT_FLAG_SUFFIX, vbTextCompare) > 0)
+If Not readOK Then
+verdict = "couldn't be read"
+ElseIf mk <> "" Then
+verdict = "PRIVACY PAGE (" & mk & ")"
 hits = hits + 1
 kindHit(idx) = kindHit(idx) + 1
-If hits <= 20 Then
-hitLines = hitLines & vbCrLf & "  " & fn & "  (" & sizeKb & " KB, " & pageCount & _
-" page(s); " & mk & ")"
-End If
-End If
-LogStep "PRIVACY PAGE CHECK: " & fn & " - " & sizeKb & " KB, " & pageCount & " page(s) - " & _
-IIf(mk = "", "results", "PRIVACY PAGE (" & mk & ")")
-Next k
-If hits > 20 Then hitLines = hitLines & vbCrLf & "  ...and " & (hits - 20) & " more"
-
-report = folder & vbCrLf & vbCrLf & pdfNames.count & " PDF(s) read: " & hits & " " & _
-IIf(hits = 1, "is", "are") & " Google's privacy page ('Before you continue to Google'), " & _
-"not search results."
-report = report & vbCrLf & vbCrLf & "Privacy page / all, by kind of search:"
-For j = 1 To kindCount
-report = report & vbCrLf & "  " & kindName(j) & ": " & kindHit(j) & " / " & kindAll(j)
-Next j
-If hits > 0 Then
-report = report & vbCrLf & vbCrLf & "Privacy-page files:" & hitLines
+ElseIf Not PdfFromEdgeWriter(b) Then
+verdict = "printed another way, not Edge's Save as PDF - links can't be read"
+otherHits = otherHits + 1
+ElseIf resultLinks = 0 And tabLinks = 0 Then
+verdict = "CHECK PAGE - no results page in it"
+checkHits = checkHits + 1
+kindCheck(idx) = kindCheck(idx) + 1
+If Not flagged Then checkClean = checkClean + 1
+ElseIf FileLen(folder & "\" & fn) < CAPTCHA_SIZE_HINT Then
+verdict = "small - Google found little?"
+smallHits = smallHits + 1
 Else
-report = report & vbCrLf & vbCrLf & "If one of these PDFs does show Google's privacy " & _
-"page, this check doesn't recognise that version of the page yet."
+verdict = "results"
 End If
-TopMostMsgBox report, "Privacy Page Check", MB_OK Or MB_ICONINFO
+If flagged Then verdict = verdict & ", already flagged"
+' Listed: every page that isn't plainly results, and every one without a
+' result link (a page Google found nothing for passes on its search tabs).
+If verdict <> "results" Or resultLinks = 0 Then
+listed = listed + 1
+If listed <= 20 Then
+hitLines = hitLines & vbCrLf & "  " & fn & "  (" & sizeKb & " KB, " & pageCount & _
+" page(s); links: " & resultLinks & " to results, " & tabLinks & " search tabs) - " & verdict
+End If
+End If
+Next k
+If listed > 20 Then hitLines = hitLines & vbCrLf & "  ...and " & (listed - 20) & " more"
+
+report = folder & vbCrLf & vbCrLf & pdfNames.count & " PDF(s) read:" & vbCrLf & _
+"  " & checkHits & " look like Google's check pages ('Verifying your request' or 'I'm not a " & _
+"robot' - no results page in them)" & IIf(checkClean > 0, ", " & checkClean & _
+" of them under a normal name", "") & vbCrLf & _
+"  " & hits & " Google's privacy page ('Before you continue to Google')" & vbCrLf & _
+"  " & smallHits & " small results page(s) - Google found little" & vbCrLf & _
+"  " & otherHits & " printed another way (Microsoft Print to PDF?) - judged by size only"
+report = report & vbCrLf & vbCrLf & "Check pages / privacy pages / all, by kind of search:"
+For j = 1 To kindCount
+report = report & vbCrLf & "  " & kindName(j) & ": " & kindCheck(j) & " / " & kindHit(j) & _
+" / " & kindAll(j)
+Next j
+If listed > 0 Then report = report & vbCrLf & vbCrLf & "Files:" & hitLines
+If checkClean > 0 Then
+report = report & vbCrLf & vbCrLf & "A check page under a normal name passed as a result " & _
+"before v4.9. Run the case again and answer Yes to 'Re-run Failed Only?' to redo just " & _
+"those, then run PDF Merge again."
+End If
+LogStep "SEARCH PDF CHECK: " & pdfNames.count & " PDF(s) - " & checkHits & " check page(s) (" & _
+checkClean & " under a normal name), " & hits & " privacy page(s), " & smallHits & " small, " & _
+otherHits & " printed another way"
+TopMostMsgBox report, "Search PDF Check", MB_OK Or MB_ICONINFO
 Exit Sub
 Fail:
 MsgBox "Couldn't check the folder." & vbCrLf & "Error " & Err.Number & ": " & Err.Description, _
-vbExclamation, "Privacy Page Check"
+vbExclamation, "Search PDF Check"
 End Sub
 
 ' The Edge to launch - looked up once per run (v4.5), not per search.
@@ -3978,7 +4218,7 @@ Dim waitCounter As Long, retryPrint As Long, saveAttempts As Long
 Dim isFileReady As Boolean, saveWindowReady As Boolean
 Dim fileSizeCheck As Long
 Dim retryResponse As VbMsgBoxResult
-Dim askedCheck As Boolean, lastLen As Long, sameReads As Long, clearedCheck As Boolean
+Dim askedCheck As Boolean, lastLen As Long, sameReads As Long, clearedCheck As Boolean, pageIsCheck As Boolean
 #If VBA7 Then
 Dim hwndDialog As LongPtr, hEdge As LongPtr
 #Else
@@ -4201,10 +4441,23 @@ End If
 SmartWait 0.4
 If bAbort Then GoTo EmergencyClose
 Next waitCounter
-If fileSizeCheck < CAPTCHA_SIZE_HINT And Not askedCheck And Not m_visibleCheckDeclined Then
+' Edge has finished writing it once it ends in "%%EOF"; a full-size page is
+' then read for a results page too - Google's "Verifying your request" page
+' can print over 100 KB (v4.9).
+For waitCounter = 1 To 10
+If PdfFileComplete(savePath) Then Exit For
+SmartWait 0.5
+If bAbort Then GoTo EmergencyClose
+Next waitCounter
+On Error Resume Next
+fileSizeCheck = FileLen(savePath)
+On Error GoTo FuncFail
+pageIsCheck = False
+If fileSizeCheck >= CAPTCHA_SIZE_HINT Then pageIsCheck = PdfIsCheckPage(savePath)
+If (fileSizeCheck < CAPTCHA_SIZE_HINT Or pageIsCheck) And Not askedCheck And Not m_visibleCheckDeclined Then
 askedCheck = True
-LogStep "  VISIBLE: saved page is " & fileSizeCheck & "B, under " & CAPTCHA_SIZE_HINT & _
-"B - asking the analyst to clear Google's check in the open tab"
+LogStep "  VISIBLE: saved page is " & fileSizeCheck & "B" & IIf(pageIsCheck, ", no results page in it", _
+", under " & CAPTCHA_SIZE_HINT & "B") & " - asking the analyst to clear Google's check in the open tab"
 Application.StatusBar = "OSINT: click Continue on Google's page in Edge, then answer the box"
 ' The window just printed, so the box is over the page that is saved again.
 If hEdge <> 0 Then ForceForeground hEdge
@@ -4227,15 +4480,16 @@ Case Else
 m_visibleCheckDeclined = True
 LogStep "  VISIBLE: analyst skipped this search - left flagged, no more asks this run"
 End Select
-ElseIf fileSizeCheck < CAPTCHA_SIZE_HINT And clearedCheck Then
-' Saved again after the analyst's Yes and still small (v4.4): Google found
-' little or nothing for this search, or a check is still showing. The
-' analyst says which; kept, it counts as this search's result this run.
+ElseIf (fileSizeCheck < CAPTCHA_SIZE_HINT Or pageIsCheck) And clearedCheck Then
+' Saved again after the analyst's Yes and still small, or still with no
+' results page in it (v4.4, v4.9): Google found little or nothing for this
+' search, or a check is still showing. The analyst says which; kept, it
+' counts as this search's result this run.
 If hEdge <> 0 Then ForceForeground hEdge
 If ConfirmSmallResult() Then
 KeepSmallResult savePath
-LogStep "  VISIBLE: analyst kept a small page (" & fileSizeCheck & "B) as the result - " & _
-"Google found little"
+LogStep "  VISIBLE: analyst kept the page (" & fileSizeCheck & "B" & IIf(pageIsCheck, _
+", no results page in it", "") & ") as the result - Google found little"
 Else
 LogStep "  VISIBLE: analyst said a check is still showing - left flagged"
 End If
@@ -4333,10 +4587,11 @@ vbCrLf & _
 "Cancel - skip it, and don't ask again this run." & vbCrLf & vbCrLf & _
 "(Drag this box aside if it covers the page.)"
 Else
-msg = "The page saved for this search is small: Google is showing a check in place " & _
-"of the results - its 'Verifying your request' page or its 'I'm not a robot' box - " & _
-"or it found very little. Google wants a person to clear its checks, so the tool " & _
-"doesn't." & vbCrLf & vbCrLf & _
+msg = "The page saved for this search doesn't look like Google's results - it is " & _
+"small, or it has no results or search tabs in it: Google is showing a check in place " & _
+"of the results - its 'Verifying your request' page or its 'I'm not a robot' box - or " & _
+"it found very little. Google wants a person to clear its checks, so the tool doesn't." & _
+vbCrLf & vbCrLf & _
 "You can use the mouse for this one step. In the Edge window:" & vbCrLf & _
 "  - 'Verifying your request': wait for the Continue button to turn blue, then " & _
 "click it. Don't refresh the page." & vbCrLf & _
@@ -4387,12 +4642,14 @@ Done:
 End Function
 
 ' Asked when the page saved again after the analyst's Yes is still small
-' (v4.4): Google's results for a search that found little, or a check page
-' still showing? True = keep it as the result. No is the default button, so
-' a stray Enter doesn't keep a check page.
+' (v4.4), or still has no results page in it (v4.9): Google's results for a
+' search that found little, or a check page still showing? True = keep it as
+' the result. No is the default button, so a stray Enter doesn't keep a check
+' page.
 Private Function ConfirmSmallResult() As Boolean
 Dim msg As String
-msg = "The page saved again is still small - about the size of Google's check pages." & _
+msg = "The page saved again still doesn't look like Google's results - it is small, or " & _
+"it has no results or search tabs in it." & _
 vbCrLf & vbCrLf & _
 "Is it Google's results for this search - 'did not match any documents', or only a " & _
 "few results - and NOT 'Verifying your request' or 'I'm not a robot'?" & vbCrLf & vbCrLf & _
