@@ -28,12 +28,6 @@ Option Explicit
 ' Direct Win32 imports - we reach past the VBA wrappers for things
 ' like foreground windows and modal dialogs because the wrappers
 ' don't behave well on locked-down / VDI hosts.
-' When the mouse or keyboard was last used (GetLastInputInfo), for Visible
-' mode's stop-and-ask (v4.7, AnalystActsWithin).
-Private Type LASTINPUTINFO
-cbSize As Long
-dwTime As Long
-End Type
 #If VBA7 Then
 Private Declare PtrSafe Function ShellExecute Lib "shell32.dll" Alias "ShellExecuteA" _
 (ByVal hwnd As LongPtr, ByVal lpOperation As String, ByVal lpFile As String, _
@@ -86,7 +80,6 @@ Private Declare PtrSafe Function lstrlenW Lib "kernel32" (ByVal lpString As Long
 Private Declare PtrSafe Sub MoveMemory Lib "kernel32" Alias "RtlMoveMemory" _
 (ByVal dest As LongPtr, ByVal src As LongPtr, ByVal bytes As LongPtr)
 Private Declare PtrSafe Sub Sleep Lib "kernel32" (ByVal dwMilliseconds As Long)
-Private Declare PtrSafe Function GetLastInputInfo Lib "user32" (ByRef plii As LASTINPUTINFO) As Long
 Private Declare PtrSafe Function GetTickCount Lib "kernel32" () As Long
 #Else
 Private Declare Function ShellExecute Lib "shell32.dll" Alias "ShellExecuteA" _
@@ -137,7 +130,6 @@ Private Declare Function lstrlenW Lib "kernel32" (ByVal lpString As Long) As Lon
 Private Declare Sub MoveMemory Lib "kernel32" Alias "RtlMoveMemory" _
 (ByVal dest As Long, ByVal src As Long, ByVal bytes As Long)
 Private Declare Sub Sleep Lib "kernel32" (ByVal dwMilliseconds As Long)
-Private Declare Function GetLastInputInfo Lib "user32" (ByRef plii As LASTINPUTINFO) As Long
 Private Declare Function GetTickCount Lib "kernel32" () As Long
 #End If
 
@@ -343,6 +335,13 @@ Private Const SOLVE_CLOSE_WAIT_SEC As Long = 35
 ' before a missing one is opened once more.
 Private Const SOLVE_PROFILE_FREE_SEC As Long = 8
 Private Const SOLVE_WINDOW_WAIT_SEC As Long = 12
+' The "I'm not a robot" windows are read by their titles before the analyst
+' is asked anything (v4.11, ReadRobotWindows): for up to SOLVE_READ_SEC, and
+' a title that is an address - the robot page's, or a page still loading -
+' counts as the check once it has held SOLVE_CHECK_TITLE_SEC. A Visible
+' search's window is read the same way before it is printed (VisibleTitleCheck).
+Private Const SOLVE_READ_SEC As Long = 15
+Private Const SOLVE_CHECK_TITLE_SEC As Long = 5
 ' Don't disrupt the analyst on the FIRST CAPTCHA - a lot of them clear
 ' on a plain retry (fresh Edge/cookies). Only arm the visible solve
 ' window once a task has already been retried this many times and is
@@ -825,13 +824,14 @@ Dim startMsg As String
 startMsg = "I'm going to run the searches now! Please keep your hands off the mouse " & _
 "and keyboard so I don't get interrupted." & vbCrLf & vbCrLf & _
 "(If things go wrong, just hold down the ESC key for 2 seconds to stop me)."
-' v4.7: in Visible mode, using the mouse is how the analyst stops a search to
-' clear Google's check (PrintSearchToPDF_Interactive).
+' v4.11: in Visible mode the tool stops on Google's check by itself - before
+' printing when Edge's window title shows it, else once the saved page shows
+' it - with the page left open (PrintSearchToPDF_Interactive). Nothing for
+' the analyst to watch for.
 If Not USE_HEADLESS Then startMsg = startMsg & vbCrLf & vbCrLf & _
-"Visible mode: if Google shows 'Verifying your request' or 'I'm not a robot', move " & _
-"the mouse as soon as you see it - I'll stop before saving that search and ask you " & _
-"to clear it. If Edge's print box is already open, close it with its Cancel button, " & _
-"not ESC (ESC stops the run)."
+"Visible mode: if Google shows a check ('Verifying your request', 'I'm not a " & _
+"robot' or its privacy page), leave it - no need to watch for it. I'll stop with " & _
+"a beep and a box, with the page left open in Edge, and you clear it then."
 TopMostMsgBox startMsg, "Starting Searches", MB_OK Or MB_ICONINFO
 LogStep "STEP 3: Starting Searches MsgBox dismissed -> proceeding to searches"
 
@@ -931,13 +931,11 @@ fastRescue.count & " search(es) didn't get a clean results page in " & modeName(
 "with few or no results, or Google's privacy page) and were saved with a '" & _
 CAPTCHA_FLAG_SUFFIX & "' or '" & CONSENT_FLAG_SUFFIX & "' tag." & vbCrLf & vbCrLf & _
 "Re-run just those " & fastRescue.count & " now in VISIBLE mode?" & vbCrLf & vbCrLf & _
-"Browser windows will open - keep your hands off the mouse and keyboard, except " & _
-"to clear a check: if Google shows 'Verifying your request' or 'I'm not a robot', " & _
-"move the mouse as soon as you see it and the tool stops before saving and asks " & _
-"you to clear it (click Continue, or tick 'I'm not a robot'). If Edge's print box " & _
-"is already open, close it with its Cancel button, not ESC (ESC stops the run). It " & _
-"also asks when a saved page comes out small or without results. Ones that succeed " & _
-"are saved under the normal name and their flagged files are deleted.", _
+"Browser windows will open - keep your hands off the mouse and keyboard. If Google " & _
+"shows a check ('Verifying your request' or 'I'm not a robot'), leave it: the tool " & _
+"stops by itself with a beep and a box, with the page left open in Edge, and asks " & _
+"you to clear it then (click Continue, or tick 'I'm not a robot'). Ones that " & _
+"succeed are saved under the normal name and their flagged files are deleted.", _
 "Finish Blocked Searches?", MB_YESNO Or MB_ICONQUESTION Or MB_TOPMOST)
 
 If rescueResp = IDYES Then
@@ -3069,6 +3067,17 @@ LogStep "HUMAN-SOLVE: windows opened - how many can't be told (WMI blocked)"
 Else
 LogStep "HUMAN-SOLVE: " & winsOpen & " of " & MAX_PARALLEL & " window(s) showed"
 End If
+' v4.11: the "I'm not a robot" windows are read before anyone is asked
+' anything. When every one went straight to Google's results there is
+' nothing to clear: no box, taken as a No (step 4). The privacy-page
+' windows are not read - their answer settles the link matches for the run.
+Dim readHow As String, readVerdict As Long
+If Not forConsent And winsOpen > 0 Then
+Application.StatusBar = "OSINT: checking what Google shows in the browser window(s)..."
+readVerdict = ReadRobotWindows(isOpen, readHow)
+LogStep "HUMAN-SOLVE: read the windows - " & readHow & " -> " & _
+Choose(readVerdict + 1, "can't tell, box shown", "all on results, no box", "check showing, box shown")
+End If
 
 ' 4. Wait for the analyst. Human-paced - they clear the check / accept the
 ' privacy page in each window and let the results load; the tool closes
@@ -3076,7 +3085,9 @@ End If
 ' windows that showed. For "I'm not a robot" it asks
 ' whether a check showed at all: No - the windows went straight to Google's
 ' results - leaves nothing to clear in them, so no more of these windows
-' open this run; searches still blocked go to the Visible re-run.
+' open this run; searches still blocked go to the Visible re-run. v4.11:
+' not asked when reading the windows found every one on Google's results -
+' taken as that No, with no box.
 Dim solveTitle As String, solveLead As String, winLine As String, winWhat As String
 If forConsent Then
 solveTitle = "Google Privacy Page"
@@ -3113,8 +3124,14 @@ solveMsg = solveLead & vbCrLf & vbCrLf & winLine & vbCrLf & _
 ' rest of the run (v4.2). Yes is the default button.
 askLinks = forConsent And Not m_solveSawTitle And Not m_linksConfirmed
 m_solveSawTitle = False
+If readVerdict <> 1 Then
 Application.StatusBar = "OSINT: clear any check in the browser window(s), then answer the box"
-If askLinks Then
+End If
+If readVerdict = 1 Then
+m_robotWindowsOff = True
+LogStep "HUMAN-SOLVE: the window(s) went straight to Google's results - closed with no box; " & _
+"no more 'I'm not a robot' windows this run"
+ElseIf askLinks Then
 solveMsg = solveMsg & vbCrLf & vbCrLf & _
 "Did Google's privacy page ('Before you continue to Google') show " & inWin & "?" & _
 vbCrLf & vbCrLf & _
@@ -3594,30 +3611,14 @@ Dim h As LongPtr
 #Else
 Dim h As Long
 #End If
-Dim wmi As Object, procs As Object, p As Object
-Dim pidList(0 To 255) As Long, pidWorker(0 To 255) As Long, pidCount As Long
-Dim cmdLine As String, k As Long, pid As Long, j As Long, opened As Long, guard As Long
+Dim pidList() As Long, pidWorker() As Long, pidCount As Long
+Dim k As Long, pid As Long, j As Long, opened As Long, guard As Long
+pidCount = WorkerPidMap(pidList, pidWorker)
+If pidCount < 0 Then
 WorkerWindowsOpen = -1
+Exit Function
+End If
 On Error Resume Next
-Set wmi = GetObject("winmgmts:\\.\root\cimv2")
-If wmi Is Nothing Then Exit Function
-Set procs = wmi.ExecQuery( _
-"SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name = 'msedge.exe'")
-If procs Is Nothing Then Exit Function
-For Each p In procs
-cmdLine = ""
-cmdLine = CStr(p.CommandLine)
-For k = 0 To MAX_PARALLEL - 1
-If InStr(1, cmdLine, GetWorkerProfileName(k), vbTextCompare) > 0 Then
-If pidCount <= 255 Then
-pidList(pidCount) = CLng(p.ProcessId)
-pidWorker(pidCount) = k
-pidCount = pidCount + 1
-End If
-Exit For
-End If
-Next k
-Next p
 h = FindWindowEx(0, 0, "Chrome_WidgetWin_1", vbNullString)
 Do While h <> 0 And guard < 1000
 guard = guard + 1
@@ -3637,6 +3638,155 @@ For k = 0 To MAX_PARALLEL - 1
 If isOpen(k) Then opened = opened + 1
 Next k
 WorkerWindowsOpen = opened
+End Function
+
+' The worker Edge processes, from one WMI query (v4.11): pidList(k) and the
+' worker it runs on, pidWorker(k). Returns how many; -1 when WMI is blocked.
+Private Function WorkerPidMap(ByRef pidList() As Long, ByRef pidWorker() As Long) As Long
+Dim wmi As Object, procs As Object, p As Object
+Dim cmdLine As String, k As Long, n As Long
+ReDim pidList(0 To 255)
+ReDim pidWorker(0 To 255)
+WorkerPidMap = -1
+On Error Resume Next
+Set wmi = GetObject("winmgmts:\\.\root\cimv2")
+If wmi Is Nothing Then Exit Function
+Set procs = wmi.ExecQuery( _
+"SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name = 'msedge.exe'")
+If procs Is Nothing Then Exit Function
+For Each p In procs
+cmdLine = ""
+cmdLine = CStr(p.CommandLine)
+For k = 0 To MAX_PARALLEL - 1
+If InStr(1, cmdLine, GetWorkerProfileName(k), vbTextCompare) > 0 Then
+If n <= 255 Then
+pidList(n) = CLng(p.ProcessId)
+pidWorker(n) = k
+n = n + 1
+End If
+Exit For
+End If
+Next k
+Next p
+WorkerPidMap = n
+End Function
+
+' What the "I'm not a robot" windows show, read from their titles before
+' the analyst is asked anything (v4.11). 1 = every window went straight to
+' Google's results (held 2s); 2 = one shows a check - Google's privacy
+' page, or an address as the title (the robot page has one; a page still
+' loading has one for a moment) held SOLVE_CHECK_TITLE_SEC; 0 = can't tell
+' within SOLVE_READ_SEC, or WMI is blocked. A check once seen settles it -
+' the analyst may clear it straight away, and the window then shows
+' results - and a window that closes keeps what it last showed. how gets
+' each window's state and how long it held, for the log: never the titles,
+' which hold the search.
+Private Function ReadRobotWindows(ByRef isOpen() As Boolean, ByRef how As String) As Long
+Dim pidList() As Long, pidWorker() As Long, pidCount As Long
+Dim st() As Long, since() As Date, cur() As Long
+Dim startT As Date, w As Long, held As Long, verdict As Long, allResults As Boolean
+how = ""
+pidCount = WorkerPidMap(pidList, pidWorker)
+If pidCount <= 0 Then
+how = "can't read them (WMI blocked, or no window's Edge found)"
+Exit Function
+End If
+ReDim st(0 To MAX_PARALLEL - 1)
+ReDim since(0 To MAX_PARALLEL - 1)
+For w = 0 To MAX_PARALLEL - 1
+st(w) = -1
+Next w
+startT = Now
+Do
+SolveWindowStates pidList, pidWorker, pidCount, cur
+allResults = True
+For w = 0 To MAX_PARALLEL - 1
+If isOpen(w) Then
+If cur(w) >= 0 And cur(w) <> st(w) Then
+st(w) = cur(w)
+since(w) = Now
+End If
+held = 0
+If st(w) >= 0 Then held = DateDiff("s", since(w), Now)
+If st(w) = 2 Then verdict = 2
+If st(w) = 3 And held >= SOLVE_CHECK_TITLE_SEC Then verdict = 2
+If st(w) <> 1 Or held < 2 Then allResults = False
+End If
+Next w
+If verdict = 0 And allResults Then verdict = 1
+If verdict <> 0 Then Exit Do
+If DateDiff("s", startT, Now) >= SOLVE_READ_SEC Then Exit Do
+SmartWait 1, True
+Loop
+ReadRobotWindows = verdict
+For w = 0 To MAX_PARALLEL - 1
+If isOpen(w) Then
+If st(w) < 0 Then
+how = how & IIf(how = "", "", ", ") & "w" & w & " no title read"
+Else
+how = how & IIf(how = "", "", ", ") & "w" & w & " " & _
+Choose(st(w) + 1, "other page", "results", "privacy page", "address title") & _
+" " & DateDiff("s", since(w), Now) & "s"
+End If
+End If
+Next w
+End Function
+
+' Each worker's solve window, by its title (v4.11): cur(w) is -1 when no
+' Edge window of that worker is seen, else SolveTitleState of the title.
+' Two windows on one profile: a check counts over results, and results
+' over anything else.
+Private Sub SolveWindowStates(ByRef pidList() As Long, ByRef pidWorker() As Long, _
+ByVal pidCount As Long, ByRef cur() As Long)
+#If VBA7 Then
+Dim h As LongPtr
+#Else
+Dim h As Long
+#End If
+Dim pid As Long, j As Long, w As Long, s As Long, guard As Long, ttl As String
+ReDim cur(0 To MAX_PARALLEL - 1)
+For w = 0 To MAX_PARALLEL - 1
+cur(w) = -1
+Next w
+On Error Resume Next
+h = FindWindowEx(0, 0, "Chrome_WidgetWin_1", vbNullString)
+Do While h <> 0 And guard < 1000
+guard = guard + 1
+If IsWindowVisible(h) <> 0 Then
+pid = 0
+GetWindowThreadProcessId h, pid
+For j = 0 To pidCount - 1
+If pidList(j) = pid Then
+ttl = WindowTitleText(h)
+' The browser window itself: Edge's bubbles don't end in "Edge".
+If InStr(1, ttl, "Edge", vbTextCompare) > 0 Then
+w = pidWorker(j)
+s = SolveTitleState(ttl)
+If cur(w) < 0 Or s = 2 Or (s = 3 And cur(w) <> 2) Or (s = 1 And cur(w) = 0) Then cur(w) = s
+End If
+Exit For
+End If
+Next j
+End If
+h = FindWindowEx(0, h, "Chrome_WidgetWin_1", vbNullString)
+Loop
+End Sub
+
+' What a solve window's title says its page is (v4.11): 1 = Google's
+' results ("<search> - Google Search": the searches ask for English),
+' 2 = Google's privacy page ("Before you continue..."), 3 = an address
+' ("https://www.google...") - the robot page's title, or a page still
+' loading - and 0 = anything else.
+Private Function SolveTitleState(ByVal ttl As String) As Long
+Dim low As String
+low = LCase$(ttl)
+If InStr(low, "before you continue") > 0 Then
+SolveTitleState = 2
+ElseIf Left$(low, 4) = "http" And InStr(low, "google.") > 0 Then
+SolveTitleState = 3
+ElseIf InStr(low, " - google search") > 0 Then
+SolveTitleState = 1
+End If
 End Function
 
 ' A worker profile's cookie file - size and time saved - for the log
@@ -4406,6 +4556,7 @@ Dim isFileReady As Boolean, saveWindowReady As Boolean
 Dim fileSizeCheck As Long
 Dim retryResponse As VbMsgBoxResult
 Dim askedCheck As Boolean, lastLen As Long, sameReads As Long, clearedCheck As Boolean, pageIsCheck As Boolean
+Dim titleCheck As Long, titleHeld As Long
 #If VBA7 Then
 Dim hwndDialog As LongPtr, hEdge As LongPtr
 #Else
@@ -4424,6 +4575,7 @@ If Not m_smallAccepted Is Nothing Then m_smallAccepted.Remove LCase$(savePath)
 On Error GoTo FuncFail
 askedCheck = False
 clearedCheck = False
+titleCheck = 0
 
 edgeArgs = BuildEdgeArgs(baseURL)
 ShellExecute 0, "open", "msedge.exe", edgeArgs, "", 3
@@ -4437,11 +4589,18 @@ Next waitCounter
 ' Fallback: if the title-based match never fired (odd Edge build /
 ' locale), fall back to the first window of the class so we still try.
 If hEdge = 0 Then hEdge = FindWindow("Chrome_WidgetWin_1", vbNullString)
-' v4.7: about 3 s for the page to show - and for the analyst, if Google shows
-' its check, to reach for the mouse. Any mouse or keyboard use now stops the
-' tool before Ctrl+P (AskBeforeSave), so the print box doesn't cover the page.
+' About 3 s for the page to show (v4.7). v4.11: then the Edge window's title
+' is read (VisibleTitleCheck) - Google's "I'm not a robot" page or its
+' privacy page stops the tool before Ctrl+P (AskBeforeSave), so the print
+' box never covers it. Any other check ("Verifying your request") is
+' printed, found in the saved page and asked about then, with the tab still
+' open. Nothing waits on the analyst watching, or on the mouse.
 If Not askedCheck And Not m_visibleCheckDeclined Then
-If AnalystActsWithin(t(3)) Then GoTo AskBeforeSave
+SmartWait t(3)
+If bAbort Then GoTo EmergencyClose
+titleCheck = VisibleTitleCheck(hEdge, titleHeld)
+If bAbort Then GoTo EmergencyClose
+If titleCheck <> 0 Then GoTo AskBeforeSave
 Else
 SmartWait t(1.5)
 End If
@@ -4486,13 +4645,7 @@ End If
 End If
 
 wsh.SendKeys "^p"
-' v4.7: mouse or keyboard use while the print box opens means the analyst is
-' reaching for Google's page under it - no Enter; stop and ask instead.
-If Not askedCheck And Not m_visibleCheckDeclined Then
-If AnalystActsWithin(t(3)) Then GoTo AskBeforeSave
-Else
 SmartWait t(3)
-End If
 If bAbort Then GoTo EmergencyClose
 wsh.SendKeys "{ENTER}"
 
@@ -4513,6 +4666,16 @@ GoTo AttemptPrint
 Else
 GoTo TriggerRetryPrompt
 End If
+End If
+' v4.11: the log says how the page is saved. Only Edge's own "Save as PDF"
+' (its "Save As" box) writes the links the check of the saved page reads
+' (PdfIsCheckPage); Microsoft Print to PDF ("Save Print Output As") writes
+' none, so its pages are judged by size alone - a big "Verifying your
+' request" page would pass as results.
+If FindWindow(vbNullString, "Save Print Output As") <> 0 Then
+LogStep "  VISIBLE: saving via Microsoft Print to PDF - the saved page is judged by its size only"
+Else
+LogStep "  VISIBLE: saving via Edge's Save as PDF"
 End If
 
 SmartWait t(0.8)
@@ -4706,12 +4869,16 @@ SmartWait t(0.5)
 Exit Function
 
 AskBeforeSave:
-' v4.7 - the mouse or keyboard was used before the page was saved: the analyst
-' is clearing Google's check, or reaching for it (the print box may be over the
-' page). Nothing more is sent to Edge until they answer; asked once per search.
+' v4.11 - the Edge window's title shows Google's "I'm not a robot" page or its
+' privacy page, before the page is printed (VisibleTitleCheck): the analyst
+' is asked to clear it, with the box over that window. Nothing more is sent
+' to Edge until they answer; asked once per search.
 askedCheck = True
-LogStep "  VISIBLE: mouse or keyboard used before the save - asking the analyst " & _
-"to clear Google's check first"
+LogStep "  VISIBLE: Edge's title shows " & IIf(titleCheck = 2, "Google's privacy page", _
+"an address, held " & titleHeld & "s (Google's robot page, or a slow load)") & _
+" - asking the analyst to clear it before the save"
+Application.StatusBar = "OSINT: clear Google's check in Edge, then answer the box"
+If hEdge <> 0 Then ForceForeground hEdge
 Select Case AskAnalystToClearCheck(True)
 Case IDYES
 LogStep "  VISIBLE: analyst cleared the check - saving the page"
@@ -4736,8 +4903,9 @@ PrintSearchToPDF_Interactive = False
 End Function
 
 ' Asks the analyst to clear Google's check in the Edge tab a Visible search
-' just printed (v4.3) - or, with beforeSave (v4.7), is about to print, after
-' they used the mouse or keyboard. The caller brings that Edge window to the
+' just printed (v4.3) - or, with beforeSave (v4.7), is about to print: since
+' v4.11, when the Edge window's title shows Google's "I'm not a robot" page
+' or its privacy page (VisibleTitleCheck). The caller brings that Edge window to the
 ' front (any Edge window if none is), and the box is shown over it - not over
 ' Excel, as TopMostMsgBox does - so the page stays in view
 ' while they click. Returns IDYES (the results are showing: save the page),
@@ -4757,19 +4925,18 @@ End If
 SmartWait 0.5, True
 On Error GoTo 0
 If beforeSave Then
-msg = "The tool stopped before saving this search because the mouse or keyboard " & _
-"was used - so you can clear Google's check if it is showing (its 'Verifying your " & _
-"request' page or its 'I'm not a robot' box). Google wants a person to clear its " & _
-"checks, so the tool doesn't." & vbCrLf & vbCrLf & _
+msg = "The tool stopped before saving this search: the Edge window's title shows " & _
+"Google's 'I'm not a robot' page or its privacy page ('Before you continue to " & _
+"Google'), not the results. Google wants a person to answer these, so the tool " & _
+"doesn't." & vbCrLf & vbCrLf & _
 "In the Edge window:" & vbCrLf & _
-"  - If Edge's print box is open, close it with its Cancel button - not ESC, " & _
-"which stops the whole run." & vbCrLf & _
+"  - 'I'm not a robot': tick it and complete the check." & vbCrLf & _
+"  - 'Before you continue to Google': accept it." & vbCrLf & _
 "  - 'Verifying your request': wait for the Continue button to turn blue, then " & _
 "click it. Don't refresh the page." & vbCrLf & _
-"  - 'I'm not a robot': tick it and complete the check." & vbCrLf & _
 "  - Then let the results load." & vbCrLf & vbCrLf & _
-"Yes - the results are showing (even if Google found nothing): save the page." & _
-vbCrLf & _
+"Yes - the results are showing (even if Google found nothing, or the page was only " & _
+"slow to load): save the page." & vbCrLf & _
 "No - skip this search (a page flagged earlier stays flagged)." & vbCrLf & _
 "Cancel - skip it, and don't ask again this run." & vbCrLf & vbCrLf & _
 "(Drag this box aside if it covers the page.)"
@@ -4795,37 +4962,47 @@ AskAnalystToClearCheck = MessageBoxW(0, StrPtr(msg), StrPtr("Clear Google's Chec
 MB_YESNOCANCEL Or MB_ICONWARNING Or MB_TOPMOST Or MB_SETFOREGROUND Or MB_SYSTEMMODAL)
 End Function
 
-' Waits secs, as SmartWait does (ESC still stops the run), but returns True as
-' soon as the mouse or keyboard is used (v4.7). It starts counting a moment
-' after it is called, so the tool's own keystrokes just before don't count.
-Private Function AnalystActsWithin(ByVal secs As Single) As Boolean
-Dim baseTick As Long, i As Long, n As Long
-SmartWait 0.3
-If bAbort Then Exit Function
-baseTick = GetTickCount()
-n = CLng(secs * 10)
-For i = 1 To n
-SmartWait 0.1
-If bAbort Then Exit Function
-If InputSince(baseTick) Then
-AnalystActsWithin = True
+' Reads the Edge window of a Visible search by its title, before Ctrl+P
+' (v4.11): 2 = Google's privacy page ("Before you continue..."), 3 = an
+' address title ("https://www.google...") held SOLVE_CHECK_TITLE_SEC -
+' Google's "I'm not a robot" page is titled with its address; a page still
+' loading is too, for a moment - else 0: print as normal. A window whose
+' title doesn't name Edge (the class fallback) reads 0. Google's
+' "Verifying your request" page most likely reads 0 too; the check of the
+' saved page catches it. The hold is in real time (GetTickCount), not t():
+' a fast timing profile mustn't shorten it. heldSec: how long an address
+' title was watched, for the log. ESC still stops the run.
+#If VBA7 Then
+Private Function VisibleTitleCheck(ByVal h As LongPtr, ByRef heldSec As Long) As Long
+#Else
+Private Function VisibleTitleCheck(ByVal h As Long, ByRef heldSec As Long) As Long
+#End If
+Dim ttl As String, s As Long, t0 As Long, ms As Double, guard As Long
+On Error Resume Next
+heldSec = 0
+If h = 0 Then Exit Function
+t0 = GetTickCount()
+Do
+ttl = WindowTitleText(h)
+If InStr(1, ttl, "Edge", vbTextCompare) = 0 Then Exit Function
+s = SolveTitleState(ttl)
+If s = 2 Then
+VisibleTitleCheck = 2
 Exit Function
 End If
-Next i
-End Function
-
-' True when the mouse or keyboard was used after baseTick (v4.7). Ticks are
-' compared as Double, with the 49.7-day wrap of the tick count allowed for.
-Private Function InputSince(ByVal baseTick As Long) As Boolean
-Dim lii As LASTINPUTINFO, d As Double
-On Error GoTo Done
-lii.cbSize = Len(lii)
-If GetLastInputInfo(lii) = 0 Then Exit Function
-d = CDbl(lii.dwTime) - CDbl(baseTick)
-If d > 2147483647# Then d = d - 4294967296#
-If d < -2147483648# Then d = d + 4294967296#
-InputSince = (d > 0)
-Done:
+If s <> 3 Then Exit Function
+ms = CDbl(GetTickCount()) - CDbl(t0)
+If ms < 0 Then ms = ms + 4294967296#
+heldSec = CLng(Int(ms / 1000))
+If ms >= SOLVE_CHECK_TITLE_SEC * 1000# Then
+VisibleTitleCheck = 3
+Exit Function
+End If
+guard = guard + 1
+If guard > 100 Then Exit Function
+SmartWait 0.25
+If bAbort Then Exit Function
+Loop
 End Function
 
 ' Asked when the page saved again after the analyst's Yes is still small
