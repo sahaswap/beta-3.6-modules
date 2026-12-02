@@ -62,6 +62,11 @@ ByVal lParam As LongPtr) As LongPtr
 Private Declare PtrSafe Function IsWindowVisible Lib "user32" (ByVal hwnd As LongPtr) As Long
 Private Declare PtrSafe Function GetWindowText Lib "user32" Alias "GetWindowTextA" _
 (ByVal hwnd As LongPtr, ByVal lpString As String, ByVal cch As Long) As Long
+' WM_CLOSE to a worker Edge window: a normal close, so Edge writes its
+' cookies before it exits (CloseWorkerBrowsers).
+Private Declare PtrSafe Function PostMessage Lib "user32" Alias "PostMessageA" _
+(ByVal hwnd As LongPtr, ByVal wMsg As Long, ByVal wParam As LongPtr, _
+ByVal lParam As LongPtr) As Long
 ' The clipboard's text, read and put back, for Sheet1's Ctrl+V (OsddPaste).
 Private Declare PtrSafe Function IsClipboardFormatAvailable Lib "user32" (ByVal wFormat As Long) As Long
 Private Declare PtrSafe Function GetClipboardSequenceNumber Lib "user32" () As Long
@@ -108,6 +113,9 @@ ByVal lParam As Long) As Long
 Private Declare Function IsWindowVisible Lib "user32" (ByVal hwnd As Long) As Long
 Private Declare Function GetWindowText Lib "user32" Alias "GetWindowTextA" _
 (ByVal hwnd As Long, ByVal lpString As String, ByVal cch As Long) As Long
+Private Declare Function PostMessage Lib "user32" Alias "PostMessageA" _
+(ByVal hwnd As Long, ByVal wMsg As Long, ByVal wParam As Long, _
+ByVal lParam As Long) As Long
 Private Declare Function IsClipboardFormatAvailable Lib "user32" (ByVal wFormat As Long) As Long
 Private Declare Function GetClipboardSequenceNumber Lib "user32" () As Long
 Private Declare Function GetClipboardData Lib "user32" (ByVal wFormat As Long) As Long
@@ -139,6 +147,7 @@ Private Const IDNO     As Long = 7
 ' field back (true paste verification).
 Private Const WM_GETTEXT As Long = &HD
 Private Const WM_GETTEXTLENGTH As Long = &HE
+Private Const WM_CLOSE As Long = &H10
 
 ' ---- Tunables ----
 ' Anything above MIN_PDF_SIZE_BYTES is treated as a real PDF.
@@ -314,7 +323,13 @@ Private Const CAPTCHA_CIRCUIT_MAX_TRIPS As Long = 4      ' give up after this ma
 ' run before it can prompt again.
 Private Const CAPTCHA_HUMAN_SOLVE_ENABLED As Boolean = True
 Private Const HUMAN_SOLVE_COOLDOWN_SEC As Long = 30      ' min gap between solve prompts
-Private Const HUMAN_SOLVE_FLUSH_SEC As Long = 3          ' let Edge write cookies before we close it
+' After the analyst's OK, how long the solve windows get to close
+' normally before what is left is ended by force. Edge writes its
+' cookies (the privacy page accepted, a solved CAPTCHA) to the profile
+' when it closes normally, and otherwise only every 30 seconds - the old
+' fixed 3s wait and forced close (HUMAN_SOLVE_FLUSH_SEC) lost anything
+' done in the windows less than 30s before it.
+Private Const SOLVE_CLOSE_WAIT_SEC As Long = 35
 ' Don't disrupt the analyst on the FIRST CAPTCHA - a lot of them clear
 ' on a plain retry (fresh Edge/cookies). Only arm the visible solve
 ' window once a task has already been retried this many times and is
@@ -322,6 +337,58 @@ Private Const HUMAN_SOLVE_FLUSH_SEC As Long = 3          ' let Edge write cookie
 ' 2 retries the window opens after ~2 renders (~10-15s) on a genuinely
 ' stuck search, not on the first transient hit.
 Private Const HUMAN_SOLVE_RETRY_THRESHOLD As Long = 2    ' retries before opening solve tabs
+
+' ---- Google's privacy page (v4.2) ----
+' Where Google counts the VDI's traffic as needing cookie consent, a
+' search from a profile without Google's consent cookie comes back as its
+' privacy page, "Before you continue to Google", laid over the results.
+' Printed, that page is about as big as a real results page, so the size
+' checks above pass it and it was being saved as the result.
+'
+' It is recognised from what Edge writes into the PDF as plain text: the
+' page title ("Before you continue..." is the privacy page itself; a
+' results page is "<search> - Google Search") and every link ("/URI
+' (https://...)"): the privacy page's links go to consent.google.com
+' ("More options") and carry utm_source=ucb...; a results page has
+' neither. Reading the PDF back costs no extra Edge launch - each launch
+' from Excel trips the VDI's ASR popup, so the check never adds one.
+'
+' It checks itself as it goes, nothing to run by hand:
+'   - the cookie warm-up page each run already prints (google.com) is
+'     read too, so a profile that hasn't accepted the page gets the
+'     solve windows before the first search, not after it;
+'   - a PDF with both the title and the links shows the links do mark
+'     the privacy page (m_linksConfirmed);
+'   - when the solve windows open for link matches alone and that hasn't
+'     happened yet, their prompt asks whether the page showed: Yes keeps
+'     the check as it is; No takes a link match alone as results for the
+'     rest of that run (m_linksRefuted) - the title still counts.
+' Alt+F8 > CheckSearchPdfsForPrivacyPage (optional) shows what it finds
+' in a case folder already on disk.
+Private Const CONSENT_FLAG_SUFFIX As String = "_CONSENT_UNRESOLVED"
+' False = searches no longer check their PDFs for the privacy page (they
+' are judged by size alone, as before v4.2). CheckSearchPdfsForPrivacyPage
+' still works either way.
+Private Const CONSENT_DETECT_ENABLED As Boolean = True
+' Solve windows opened per run for the privacy page. Accepting it there
+' is kept in the worker profiles, so one is normally enough; the second
+' covers a window that was missed. If the page still comes back after
+' that, the profiles are not keeping it and the searches it hits are
+' flagged instead.
+Private Const CONSENT_MAX_SOLVES As Long = 2
+' Retries of a search that showed the privacy page once no more solve
+' windows will be opened for it this run.
+Private Const CONSENT_PLAIN_RETRIES As Long = 1
+' Google adds ucbcb=1 to the search it sends a browser back to from its
+' consent page, so the page isn't shown again in a loop. Sent on every
+' search, it may keep the page from appearing for a profile without the
+' cookie at all. False = plain search URLs, as before.
+Private Const CONSENT_SKIP_PARAM_ENABLED As Boolean = True
+' Before a worker starts its next search, the Edge that ran its last one
+' on the same profile should have exited: a second Edge started on a
+' profile still in use can end without a PDF or without the profile's
+' cookies. Waited for at most this long, then the old one is ended.
+Private Const PROFILE_RELEASE_WAIT_SEC As Long = 4
 
 ' Cookie warm-up: before the real headless batch, briefly open each
 ' worker's Edge profile VISIBLY against a plain google.com homepage
@@ -333,6 +400,10 @@ Private Const HUMAN_SOLVE_RETRY_THRESHOLD As Long = 2    ' retries before openin
 ' without touching the rest of the code.
 Private Const WARM_PROFILE_COOKIES_ENABLED As Boolean = True
 Private Const WARM_COOKIE_SECONDS As Long = 8
+' The warm-up page is also checked for Google's privacy page (v4.2):
+' after WARM_COOKIE_SECONDS, its PDF gets up to this long in all to
+' finish; a page not there by then just isn't checked.
+Private Const WARM_CHECK_MAX_SEC As Long = 15
 
 ' Random inter-launch delay: after a worker finishes one search, it
 ' waits a random few seconds before grabbing its next one instead of
@@ -439,6 +510,31 @@ Private m_circuitTripCount As Long
 Private m_humanSolvePending As Boolean
 Private m_lastHumanSolve As Date
 
+' Privacy-page state (v4.2), reset at the start of each run.
+'   m_solveForConsent  - the pending solve is for the privacy page.
+'   m_consentSolves    - privacy-page solve windows opened this run.
+'   m_consentHits      - search results that came back as the page.
+'   m_consentSearches  - which searches ("entity - search"), for the
+'                        summary.
+'   m_edgeDropsCookies - an Edge policy throws cookies away (see
+'                        LogEdgeCookiePolicies), so nothing done in the
+'                        windows can be kept.
+Private m_solveForConsent As Boolean
+Private m_consentSolves As Long
+Private m_consentHits As Long
+Private m_consentSearches As Collection
+Private m_edgeDropsCookies As Boolean
+'   m_linksConfirmed   - this run, a PDF titled as the privacy page also
+'                        carried its links, or the analyst said the page
+'                        showed: a link match is the privacy page.
+'   m_linksRefuted     - the analyst said the page didn't show when the
+'                        windows opened for link matches alone: for the
+'                        rest of this run a link match alone is results.
+'   m_solveSawTitle    - a match behind the pending solve had the title.
+Private m_linksConfirmed As Boolean
+Private m_linksRefuted As Boolean
+Private m_solveSawTitle As Boolean
+
 ' The ECM import watcher (EcmWatchTick): when its next check is due, and
 ' whether an import is running.
 Private mEcmNextTick As Date
@@ -465,6 +561,16 @@ LogStep "=== Macro started (v" & TOOL_VERSION & ") ==="
 ' Excel killed mid-batch), Excel is still in our muted mode. We
 ' recover here before doing anything else. No-op if state is clean.
 ForceClearStaleOSINTState
+
+' Privacy-page tallies cover the whole run, the Visible rescue included.
+m_solveForConsent = False
+m_consentSolves = 0
+m_consentHits = 0
+m_edgeDropsCookies = False
+m_linksConfirmed = False
+m_linksRefuted = False
+m_solveSawTitle = False
+Set m_consentSearches = New Collection
 
 ' ---- Declarations ----
 Dim ws As Worksheet, masterWs As Worksheet
@@ -603,6 +709,16 @@ LogStep "STEP 2: after AutoPrewarmDNS"
 ' first-run cost is paid while the analyst is still answering
 ' prompts. Fire-and-forget; DrainPrewarmAndCleanup picks up the
 ' pieces just before the real dispatch begins.
+' Worker windows left open (the Profile Warm-Up ones, say) are closed
+' normally first, so the privacy page accepted in them is saved to the
+' profile instead of being lost when the prewarm below ends them by
+' force. Then log the Edge policies that decide whether cookies are kept
+' at all.
+If USE_HEADLESS Then
+CloseWorkerBrowsers 15, 3, "START"
+LogEdgeCookiePolicies
+End If
+
 LogStep "STEP 2: before PrewarmEdgeProfiles"
 PrewarmEdgeProfiles
 LogStep "STEP 2: after PrewarmEdgeProfiles"
@@ -705,7 +821,12 @@ If bAbort Then GoTo AbortProcess
 ' After a Fast run, offer to finish the CAPTCHA-blocked searches in
 ' Visible mode. Ones that succeed are saved under the normal name and
 ' their leftover _CAPTCHA_UNRESOLVED files are deleted automatically.
-If m_searchMode = smFast Then
+' v4.2: also offered after an Optimised run when searches are left on
+' Google's privacy page - Visible mode prints from the analyst's own Edge
+' profile, where that page has normally been accepted already.
+Dim consentLeftNow As Long
+consentLeftNow = ConsentFlaggedSearches(allTasks).count
+If m_searchMode = smFast Or (m_searchMode = smOptimised And consentLeftNow > 0) Then
 Dim fastRescue As Collection
 Set fastRescue = New Collection
 Dim rt As Long, rescTask As Variant
@@ -716,8 +837,9 @@ Next rt
 If fastRescue.count > 0 Then
 Dim rescueResp As Long
 rescueResp = TopMostMsgBox( _
-fastRescue.count & " search(es) hit a CAPTCHA in Fast mode and were saved with a '" & _
-CAPTCHA_FLAG_SUFFIX & "' tag." & vbCrLf & vbCrLf & _
+fastRescue.count & " search(es) didn't get a clean results page in " & modeName(m_searchMode) & _
+" mode (a CAPTCHA, or Google's privacy page) and were saved with a '" & _
+CAPTCHA_FLAG_SUFFIX & "' or '" & CONSENT_FLAG_SUFFIX & "' tag." & vbCrLf & vbCrLf & _
 "Re-run just those " & fastRescue.count & " now in VISIBLE mode?" & vbCrLf & vbCrLf & _
 "Browser windows will open - keep your hands off the mouse and keyboard. Ones that " & _
 "succeed are saved under the normal name and their flagged files are deleted.", _
@@ -739,18 +861,25 @@ If bAbort Then GoTo AbortProcess
 ' hit the SAME CAPTCHA (~71 KB) still counted as "rescued" and had its
 ' flag deleted - leaving a block page sitting under a clean name. Must
 ' match TaskHasGoodResult's bar: at least CAPTCHA_SIZE_HINT.
-Dim cleaned As Long, spRes As String, fpRes As String
+Dim cleaned As Long, spRes As String, fpRes As String, rescGood As Boolean
 For rt = 1 To fastRescue.count
 rescTask = fastRescue(rt)
 spRes = CStr(rescTask(1))
 On Error Resume Next
-If Dir(spRes) <> "" Then
-If FileLen(spRes) >= CAPTCHA_SIZE_HINT Then
+' v4.2: TaskHasGoodResult, so a re-run that printed Google's privacy
+' page (full size) doesn't clear the flags either.
+rescGood = False
+rescGood = TaskHasGoodResult(rescTask)
+If rescGood Then
 fpRes = FlagPathWithSuffix(spRes, CAPTCHA_FLAG_SUFFIX)
 If Dir(fpRes) <> "" Then
 Kill fpRes
 cleaned = cleaned + 1
 End If
+fpRes = FlagPathWithSuffix(spRes, CONSENT_FLAG_SUFFIX)
+If Dir(fpRes) <> "" Then
+Kill fpRes
+cleaned = cleaned + 1
 End If
 End If
 On Error GoTo ErrorHandler
@@ -780,17 +909,28 @@ End If
 ' suffix here, so a 71 KB block page can't pass as a real result.
 If Not allTasks Is Nothing Then
 Dim swT As Long, swTask As Variant, swSave As String, swFlag As String, swept As Long, unflagged As Long
+Dim swCFlag As String, swConsent As Boolean, sweptConsent As Long
 For swT = 1 To allTasks.count
 swTask = allTasks(swT)
 swSave = CStr(swTask(1))
 swFlag = FlagPathWithSuffix(swSave, CAPTCHA_FLAG_SUFFIX)
+swCFlag = FlagPathWithSuffix(swSave, CONSENT_FLAG_SUFFIX)
 On Error Resume Next
 If Dir(swSave) <> "" Then
+' Google's privacy page is as big as a results page, so it is read
+' for (v4.2) - worked out first, so an error can't land in a branch.
+swConsent = False
+swConsent = PdfIsConsentPage(swSave)
 If FileLen(swSave) < CAPTCHA_SIZE_HINT Then
 ' Small/blocked page left under a clean name -> flag it.
 If Dir(swFlag) <> "" Then Kill swFlag   ' replace any stale flag file
 Name swSave As swFlag
 swept = swept + 1
+ElseIf swConsent Then
+' Google's privacy page left under a clean name -> flag it as that.
+If Dir(swCFlag) <> "" Then Kill swCFlag
+Name swSave As swCFlag
+sweptConsent = sweptConsent + 1
 Else
 ' Full-size clean result present -> remove any leftover flag
 ' sidecar so this search isn't reported both saved AND unresolved.
@@ -798,13 +938,17 @@ If Dir(swFlag) <> "" Then
 Kill swFlag
 unflagged = unflagged + 1
 End If
+If Dir(swCFlag) <> "" Then
+Kill swCFlag
+unflagged = unflagged + 1
+End If
 End If
 End If
 On Error GoTo ErrorHandler
 Next swT
-If swept > 0 Or unflagged > 0 Then LogStep "SAFETY SWEEP: flagged " & swept & _
-" CAPTCHA-size file(s) under a clean name; cleared " & unflagged & _
-" stale flag(s) where a clean full-size result exists"
+If swept > 0 Or sweptConsent > 0 Or unflagged > 0 Then LogStep "SAFETY SWEEP: flagged " & swept & _
+" CAPTCHA-size file(s) and " & sweptConsent & " privacy page(s) under a clean name; cleared " & _
+unflagged & " stale flag(s) where a clean full-size result exists"
 End If
 
 ' Final authoritative unresolved count - after the rescue AND the sweep,
@@ -840,7 +984,8 @@ entityCount = IIf(CustName <> "", 1, 0) + totalCPs
 ' run-summary log) - this is what re-activates that dormant tab. One row
 ' per OSDD run: entities / searches / time taken / tool version / CAPTCHA
 ' flagged. Best-effort and self-contained, so it never disrupts the run.
-WriteLocalAuditLog ecmCase, entityCount, actualSearchCount, timeString, m_captchaFlaggedCount, "None"
+WriteLocalAuditLog ecmCase, entityCount, actualSearchCount, timeString, m_captchaFlaggedCount, _
+IIf(ConsentSearchCount() > 0, "Google privacy page on " & ConsentSearchCount() & " search(es)", "None")
 
 ' Hand Excel back to the user. Folder open is deferred until
 ' after they dismiss the success dialog (analyst-requested UX).
@@ -971,15 +1116,39 @@ summary = "All done! I saved " & actualSearchCount & " PDF(s) directly into:" & 
 "Search mode: " & modeName(m_searchMode) & vbCrLf & _
 "Total search time: " & timeString
 
-If m_captchaFlaggedCount > 0 Then
+' Searches still on Google's privacy page are reported on their own, by
+' name (v4.2); the rest of the unresolved ones are the CAPTCHA kind.
+Dim consentLeft As Collection
+Set consentLeft = ConsentFlaggedSearches(allTasks)
+
+If m_captchaFlaggedCount - consentLeft.count > 0 Then
 summary = summary & vbCrLf & vbCrLf & _
-"Heads up: " & m_captchaFlaggedCount & " search(es) kept hitting what looks like a Google " & _
+"Heads up: " & (m_captchaFlaggedCount - consentLeft.count) & " search(es) kept hitting what looks like a Google " & _
 "CAPTCHA even after repeated retries. Those are saved with a '" & CAPTCHA_FLAG_SUFFIX & _
 "' suffix instead of the normal filename so they can't be mistaken for a clean result - " & _
 "take a look and re-run just those if needed."
 End If
 
+If consentLeft.count > 0 Then
+summary = summary & vbCrLf & vbCrLf & _
+"Google's privacy page: " & consentLeft.count & " search(es) came back as Google's " & _
+"'Before you continue to Google' page instead of results, saved with a '" & _
+CONSENT_FLAG_SUFFIX & "' suffix:" & vbCrLf & ListLines(consentLeft, 5) & vbCrLf & ConsentAdvice()
+ElseIf ConsentSearchCount() > 0 Then
+summary = summary & vbCrLf & vbCrLf & _
+"Google's privacy page came up on " & ConsentSearchCount() & " search(es); they were " & _
+"re-run and are all saved normally:" & vbCrLf & ListLines(m_consentSearches, 5)
+End If
+
+' MsgBox cuts text past about 1024 characters; a longer summary goes
+' through MessageBoxW, which doesn't.
+If Len(summary) > 1000 Then
+Dim summaryTitle As String
+summaryTitle = "Success"
+MessageBoxW 0, StrPtr(summary), StrPtr(summaryTitle), MB_OK Or MB_ICONINFO Or MB_TOPMOST Or MB_SETFOREGROUND
+Else
 MsgBox summary, vbInformation, "Success"
+End If
 
 ' User dismissed the dialog - now pop the case folder so they
 ' land on the freshly-saved PDFs.
@@ -1405,6 +1574,10 @@ End Sub
 ' homepage so the profile picks up real session cookies (NID,
 ' consent, etc.) before the headless search batch - instead of the
 ' searches being the very first thing that profile says to Google.
+' It can't accept Google's privacy page (nothing clicks in it): that
+' takes the Profile Warm-Up windows, or the solve windows. But its page is
+' read for it (v4.2): a profile whose google.com shows the privacy page
+' hasn't accepted it, so the solve windows open before the first search.
 '
 ' v3.9: runs HEADLESS (hidden) now, not in visible windows. It fires
 ' a throwaway --print-to-pdf of google.com, which loads the page
@@ -1421,6 +1594,8 @@ Dim FSO As Object: Set FSO = CreateObject("Scripting.FileSystemObject")
 Dim w As Long, profilePath As String, cmd As String, warmPdf As String
 Dim browserExe As String
 Dim warmed As Long: warmed = 0
+Dim fired() As Boolean
+ReDim fired(0 To MAX_PARALLEL - 1)
 
 For w = 0 To MAX_PARALLEL - 1
 browserExe = GetEdgePath()
@@ -1446,10 +1621,11 @@ cmd = """" & browserExe & """" & _
 " --disable-extensions" & _
 " --mute-audio" & _
 " --print-to-pdf=""" & warmPdf & """" & _
-" ""https://www.google.com/"""
+" ""https://www.google.com/?hl=en"""
 
 wsh.Run cmd, 0, False   ' 0 = hidden (headless has no window anyway)
 warmed = warmed + 1
+fired(w) = True
 End If
 End If
 Next w
@@ -1462,6 +1638,54 @@ Application.StatusBar = "OSINT: warming up Google session cookies..."
 ' Give the page (and any cookie-setting redirects) time to fully
 ' settle before we hand the profile back to the search dispatcher.
 SmartWait CSng(WARM_COOKIE_SECONDS), True
+
+' v4.2: is the warm-up page Google's privacy page? Wait for the PDFs to
+' be written (a size that holds between two looks), WARM_CHECK_MAX_SEC in
+' all at most, then read them. No extra Edge launch.
+Dim lastSz() As Long, sz As Long, extraSec As Single, allReady As Boolean
+ReDim lastSz(0 To MAX_PARALLEL - 1)
+Do
+allReady = True
+For w = 0 To MAX_PARALLEL - 1
+If fired(w) Then
+warmPdf = Environ("TEMP") & "\osint_cookiewarm_w" & w & ".pdf"
+sz = 0
+If Dir(warmPdf) <> "" Then sz = FileLen(warmPdf)
+If sz = 0 Or sz <> lastSz(w) Then allReady = False
+lastSz(w) = sz
+End If
+Next w
+If allReady Then Exit Do
+If extraSec >= WARM_CHECK_MAX_SEC - WARM_COOKIE_SECONDS Then Exit Do
+SmartWait 0.5, True
+extraSec = extraSec + 0.5
+Loop
+
+Dim ev As String, evTitle As Boolean
+For w = 0 To MAX_PARALLEL - 1
+If fired(w) Then
+warmPdf = Environ("TEMP") & "\osint_cookiewarm_w" & w & ".pdf"
+ev = "?"
+If lastSz(w) > 0 Then ev = PdfPrivacyEvidence(warmPdf, evTitle)
+If ev = "?" Then
+LogStep "WARM-UP CHECK: w" & w & " - no warm-up page to check"
+ElseIf ev = "" Then
+LogStep "WARM-UP CHECK: w" & w & " - no privacy page"
+ElseIf Not EvidenceIsPrivacyPage(ev, evTitle) Then
+LogStep "WARM-UP CHECK: w" & w & " - " & ev & ", taken as results this run"
+Else
+' Kept as a sample of the page (google.com's own - no case data).
+FileCopy warmPdf, Environ("TEMP") & "\osint_privacy_sample_w" & w & ".pdf"
+LogStep "WARM-UP CHECK: w" & w & " shows Google's privacy page (" & ev & _
+") - the windows open before the first search"
+If CAPTCHA_HUMAN_SOLVE_ENABLED And m_consentSolves < CONSENT_MAX_SOLVES Then
+m_humanSolvePending = True
+m_solveForConsent = True
+If evTitle Then m_solveSawTitle = True
+End If
+End If
+End If
+Next w
 
 ' Belt-and-braces: kill any straggler that didn't self-exit, and
 ' drop the throwaway warm-up PDFs.
@@ -1682,7 +1906,7 @@ Dim resp As Long
 resp = TopMostMsgBox( _
 "This case already has " & goodCount & " good result(s) saved from a " & _
 "previous run, and " & pendingCount & " that are missing or were " & _
-"CAPTCHA-blocked." & vbCrLf & vbCrLf & _
+"blocked (a CAPTCHA, or Google's privacy page)." & vbCrLf & vbCrLf & _
 "YES = re-run ONLY the " & pendingCount & " missing/failed search(es)." & vbCrLf & _
 "   Recommended - far fewer requests, so much less likely to trip" & vbCrLf & _
 "   the block again. Existing good results are left untouched." & vbCrLf & vbCrLf & _
@@ -1724,6 +1948,8 @@ savePath = CStr(task(1))
 
 If Dir(savePath) = "" Then GoTo NotGood
 If FileLen(savePath) < CAPTCHA_SIZE_HINT Then GoTo NotGood
+' Google's privacy page is about as big as a results page (v4.2).
+If PdfIsConsentPage(savePath) Then GoTo NotGood
 
 ' A full-size PDF (>= CAPTCHA_SIZE_HINT) at the expected name IS a real
 ' result - the search succeeded. A leftover _CAPTCHA_UNRESOLVED sidecar
@@ -2039,6 +2265,13 @@ Dim workerCooldownUntil() As Date
 ReDim workerBusyT(0 To MAX_PARALLEL - 1)
 ReDim workerBusySec(0 To MAX_PARALLEL - 1)
 ReDim workerCooldownUntil(0 To MAX_PARALLEL - 1)
+' Per worker: when its profile was first seen still in use by the last
+' search's Edge, and whether that Edge has been ended for it already
+' (see WorkerProfileReady).
+Dim profileWaitSince() As Date
+Dim profileForced() As Boolean
+ReDim profileWaitSince(0 To MAX_PARALLEL - 1)
+ReDim profileForced(0 To MAX_PARALLEL - 1)
 Dim queueStartT As Date: queueStartT = Now
 
 Dim i As Long, a As Variant
@@ -2103,6 +2336,8 @@ Else
 For w = 0 To MAX_PARALLEL - 1
 If bAbort Then Exit For
 If Not busy(w) And Now >= workerCooldownUntil(w) Then
+' The Edge of this worker's last search must be gone from its profile.
+If Not WorkerProfileReady(w, profileWaitSince, profileForced) Then GoTo NextWorkerSlot
 pendingFound = False
 For i = 1 To n
 If bAbort Then Exit For
@@ -2145,6 +2380,7 @@ End If
 Next i
 If Not pendingFound Then Exit For
 End If
+NextWorkerSlot:
 Next w
 
 End If   ' circuit closed - normal launching
@@ -2175,6 +2411,89 @@ stableHits(i) = 0
 End If
 
 If stableHits(i) < 1 Then GoTo ContinuePollingTask
+
+' Google's privacy page ("Before you continue to Google") prints about
+' as big as a results page, so the size test below can't catch it -
+' read the PDF's links (v4.2). A PDF Edge still holds gets a few more
+' polls before it is taken as it is.
+Dim consentMk As String, consentTitle As Boolean
+consentMk = PdfPrivacyEvidence(pth(i), consentTitle)
+If consentMk = "?" Then
+If stableHits(i) < 10 Then GoTo ContinuePollingTask
+consentMk = ""
+End If
+If consentMk <> "" And Not EvidenceIsPrivacyPage(consentMk, consentTitle) Then
+LogStep "  PRIVACY CHECK [" & i & "/" & n & "] w" & wk(i) & " " & consentMk & _
+" - taken as results: the analyst saw no privacy page for link matches this run"
+consentMk = ""
+End If
+If consentMk <> "" Then
+m_consentHits = m_consentHits + 1
+NoteConsentSearch lbl(i), dsc(i)
+LogStep "  PRIVACY PAGE [" & i & "/" & n & "] w" & wk(i) & " " & sz & "B (" & consentMk & _
+") - Google's 'Before you continue' page, not results - [" & lbl(i) & "] " & dsc(i)
+
+' Open the solve windows so the analyst accepts it in the worker
+' profiles, while this run still has solves left. Retrying without
+' that just prints the same page again from the same profile.
+If CAPTCHA_HUMAN_SOLVE_ENABLED And m_consentSolves < CONSENT_MAX_SOLVES Then
+If Not m_solveForConsent Then
+LogStep "  PRIVACY PAGE: solve windows armed (" & (m_consentSolves + 1) & "/" & _
+CONSENT_MAX_SOLVES & " this run)"
+End If
+m_humanSolvePending = True
+m_solveForConsent = True
+If consentTitle Then m_solveSawTitle = True
+End If
+
+Dim consentCap As Long
+If m_solveForConsent Then consentCap = maxRetries Else consentCap = CONSENT_PLAIN_RETRIES
+If consentCap > maxRetries Then consentCap = maxRetries
+
+workerBusySec(wk(i)) = workerBusySec(wk(i)) + DateDiff("s", workerBusyT(wk(i)), Now)
+If retriesUsed(i) < consentCap Then
+On Error Resume Next
+If Dir(pth(i)) <> "" Then Kill pth(i)
+On Error GoTo Fail
+st(i) = 0                       ' back to pending - re-runs after the solve
+retriesUsed(i) = retriesUsed(i) + 1
+runningCount = runningCount - 1
+busy(wk(i)) = False
+SetWorkerCooldown wk(i), workerCooldownUntil
+somethingCompletedThisCycle = True
+retryCount = retryCount + 1
+firstSeenT(i) = #12:00:00 AM#
+lastSize(i) = 0
+stableHits(i) = 0
+nextLaunchT(i) = Now
+LogStep "  TASK retry [" & i & "/" & n & "] privacy page - requeued (attempt " & _
+(retriesUsed(i) + 1) & "/" & (consentCap + 1) & ")"
+Else
+' Out of attempts: rename it out of the way so it can never pass for
+' a result, under a name that says what it is.
+Dim consentFlag As String
+consentFlag = FlagPathWithSuffix(pth(i), CONSENT_FLAG_SUFFIX)
+On Error Resume Next
+If Dir(consentFlag) <> "" Then Kill consentFlag
+If Dir(pth(i)) <> "" Then Name pth(i) As consentFlag
+If hadBackup(i) Then
+If Dir(bak(i)) <> "" Then Name bak(i) As pth(i)
+End If
+On Error GoTo Fail
+st(i) = 3
+finalSizes(i) = 0
+doneCount = doneCount + 1
+runningCount = runningCount - 1
+busy(wk(i)) = False
+SetWorkerCooldown wk(i), workerCooldownUntil
+somethingCompletedThisCycle = True
+m_captchaFlaggedCount = m_captchaFlaggedCount + 1
+LogStep "  TASK PRIVACY-PAGE [" & i & "/" & n & "] w" & wk(i) & " after " & _
+(retriesUsed(i) + 1) & " attempt(s) - flagged as '" & consentFlag & _
+"' (NOT counted as success) - [" & lbl(i) & "] " & dsc(i)
+End If
+GoTo ContinuePollingTask
+End If
 
 ' Tiny PDF = almost certainly a CAPTCHA / interstitial.
 ' We never accept this under the expected filename:
@@ -2570,14 +2889,17 @@ End Function
 ' "I'm not a robot", then resumes the headless searches with the
 ' exemption cookies the solve just stored in each profile. Called
 ' from the dispatch loop; requeues any in-flight tasks so they re-run
-' cleanly afterwards.
+' cleanly afterwards. v4.2: also used for Google's privacy page
+' (m_solveForConsent), and the windows close normally, so what was done
+' in them is saved.
 Private Sub DoHumanCaptchaSolve(wsh As Object, ByVal n As Long, _
 ByRef st() As Long, ByRef wk() As Long, ByRef busy() As Boolean, _
 ByRef runningCount As Long)
 On Error Resume Next
 
 m_humanSolvePending = False   ' consume the flag up front
-LogStep "HUMAN-SOLVE: CAPTCHA hit - pausing for analyst to solve"
+LogStep "HUMAN-SOLVE: " & IIf(m_solveForConsent, "Google privacy page", "CAPTCHA") & _
+" hit - pausing for analyst to solve"
 
 Dim w As Long, i As Long
 
@@ -2599,10 +2921,19 @@ End If
 Next i
 
 ' 3. Open one VISIBLE Edge per worker profile at a Google search so
-' the challenge (if any) is shown for the analyst.
+' the challenge (if any) is shown for the analyst. No ucbcb on this URL:
+' these windows are where Google's privacy page SHOULD show, so it is
+' accepted and kept in the profile.
+Dim forConsent As Boolean
+forConsent = m_solveForConsent
+m_solveForConsent = False
+If forConsent Then m_consentSolves = m_consentSolves + 1
+Dim stampBefore() As String
+ReDim stampBefore(0 To MAX_PARALLEL - 1)
 Dim edgeExe As String, cmd As String, profilePath As String
 edgeExe = GetEdgePath()
 For w = 0 To MAX_PARALLEL - 1
+stampBefore(w) = CookieStoreStamp(w)
 profilePath = GetWorkerProfilePath(w)
 cmd = """" & edgeExe & """" & _
 " --user-data-dir=""" & profilePath & """" & _
@@ -2614,25 +2945,64 @@ wsh.Run cmd, 1, False   ' 1 = visible window
 Next w
 SmartWait 2, True   ' let the windows open
 
-' 4. Wait for the analyst. Human-paced - they solve in each window,
-' let the results load, then click OK.
-Application.StatusBar = "OSINT: solve the CAPTCHA in the browser window(s), then click OK"
-TopMostMsgBox _
-"Google is challenging the searches with a CAPTCHA." & vbCrLf & vbCrLf & _
-MAX_PARALLEL & " browser window(s) just opened. In EACH one, complete the " & _
-"'I'm not a robot' check and let the results page load - then click OK here." & vbCrLf & vbCrLf & _
-"(If a window already shows normal results with no challenge, just click OK.)", _
-"Solve CAPTCHA to Continue", MB_OK Or MB_ICONWARNING Or MB_TOPMOST
+' 4. Wait for the analyst. Human-paced - they accept the privacy page /
+' solve the check in each window, let the results load, close the
+' window, then click OK.
+Dim solveTitle As String, solveLead As String
+If forConsent Then
+solveTitle = "Google Privacy Page"
+solveLead = "Google is showing its privacy page ('Before you continue to Google') " & _
+"to the searches, in place of the results."
+Application.StatusBar = "OSINT: accept Google's privacy page in the browser window(s), close them, then click OK"
+Else
+solveTitle = "Solve CAPTCHA to Continue"
+solveLead = "Google is challenging the searches with a CAPTCHA."
+Application.StatusBar = "OSINT: solve the CAPTCHA in the browser window(s), close them, then click OK"
+End If
+Dim solveMsg As String, askLinks As Boolean
+solveMsg = solveLead & vbCrLf & vbCrLf & _
+MAX_PARALLEL & " browser window(s) just opened. In EACH one:" & vbCrLf & _
+"  1. If Google's privacy page shows, accept it." & vbCrLf & _
+"  2. Complete any 'I'm not a robot' check." & vbCrLf & _
+"  3. Let the results page load, then CLOSE the window - closing it is " & _
+"what saves this for the searches."
+' Opened for link matches alone, before anything this run showed that the
+' links mark the privacy page: the analyst's answer settles it for the
+' rest of the run (v4.2). Yes is the default button.
+askLinks = forConsent And Not m_solveSawTitle And Not m_linksConfirmed
+m_solveSawTitle = False
+If askLinks Then
+solveMsg = solveMsg & vbCrLf & vbCrLf & _
+"When the windows are closed: did Google's privacy page ('Before you continue " & _
+"to Google') show in either window?" & vbCrLf & vbCrLf & _
+"Yes - it showed, and you accepted it." & vbCrLf & _
+"No - both windows went straight to normal Google results."
+If TopMostMsgBox(solveMsg, solveTitle, MB_YESNO Or MB_ICONQUESTION Or MB_TOPMOST) = IDNO Then
+m_linksRefuted = True
+LogStep "HUMAN-SOLVE: analyst saw no privacy page - a link match alone is taken as " & _
+"results for the rest of this run"
+Else
+m_linksConfirmed = True
+LogStep "HUMAN-SOLVE: analyst saw the privacy page - link matches confirmed for this run"
+End If
+Else
+TopMostMsgBox solveMsg & vbCrLf & vbCrLf & "Click OK when the windows are closed.", _
+solveTitle, MB_OK Or MB_ICONWARNING Or MB_TOPMOST
+End If
 
-' 5. Give Edge a moment to write the exemption cookie to disk BEFORE
-' we close it - a hard kill before the flush would lose the solve.
-SmartWait CSng(HUMAN_SOLVE_FLUSH_SEC), True
+' 5. Let Edge close normally so it writes the cookies (the privacy page
+' accepted, a solved CAPTCHA) to the profile: windows still open are
+' asked to close, and only what is left after SOLVE_CLOSE_WAIT_SEC is
+' ended by force. The old fixed 3s wait and forced close lost anything
+' done less than 30s before it.
+CloseWorkerBrowsers SOLVE_CLOSE_WAIT_SEC, SOLVE_CLOSE_WAIT_SEC, "HUMAN-SOLVE"
 
-' 6. Close the visible windows so the profiles are free for headless.
+' 6. Each profile's cookie file before and after, so the debug log shows
+' whether it reached the disk.
 For w = 0 To MAX_PARALLEL - 1
-KillEdgeWorkerProcesses w
+LogStep "HUMAN-SOLVE: w" & w & " cookie file before [" & stampBefore(w) & _
+"] after [" & CookieStoreStamp(w) & "]"
 Next w
-SmartWait 1, True
 
 ' 7. Reset gates so the batch resumes right away.
 m_lastHumanSolve = Now
@@ -2641,7 +3011,7 @@ m_captchaHitsInWindow = 0
 m_captchaWindowStart = Now
 
 LogStep "HUMAN-SOLVE: analyst confirmed - resuming (in-flight tasks requeued)"
-Application.StatusBar = "OSINT: resuming searches after CAPTCHA solve..."
+Application.StatusBar = "OSINT: resuming searches..."
 On Error GoTo 0
 End Sub
 
@@ -2736,8 +3106,7 @@ ByVal workerIdx As Long) As String
 Dim baseURL As String, browserExe As String, profilePath As String
 Dim s As String
 
-baseURL = "https://www.google.com/search?q=" & URLEncode(query) & "&num=100&hl=en"
-If PageNum > 1 Then baseURL = baseURL & "&start=" & ((PageNum - 1) * 10)
+baseURL = SearchURL(query, PageNum)
 
 browserExe = GetEdgePath()
 profilePath = GetWorkerProfilePath(workerIdx)
@@ -2868,6 +3237,599 @@ LogStep "  KILL w" & workerIdx & " - terminated " & killed & _
 End If
 End Sub
 
+' ==================================================================
+' Worker Edge, closed the way a user closes it (v4.2)
+' ==================================================================
+' Edge writes its cookies - the privacy page accepted, a solved CAPTCHA -
+' to the profile when it closes normally, and otherwise only every 30
+' seconds. Ending it by force (KillEdgeWorkerProcesses) loses anything
+' newer, so the solve windows, and windows left open at the start of a
+' run, are closed through these instead.
+
+' Process ids of every msedge.exe running on a worker profile (visible or
+' headless). One WMI query, about a second: used around the solve windows
+' and at the start of a run, never per search.
+Private Function WorkerEdgePids() As Collection
+Dim pids As New Collection
+Dim wmi As Object, procs As Object, p As Object
+Dim cmdLine As String, k As Long
+Set WorkerEdgePids = pids
+On Error Resume Next
+Set wmi = GetObject("winmgmts:\\.\root\cimv2")
+If wmi Is Nothing Then Exit Function
+Set procs = wmi.ExecQuery( _
+"SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name = 'msedge.exe'")
+If procs Is Nothing Then Exit Function
+For Each p In procs
+cmdLine = ""
+cmdLine = CStr(p.CommandLine)
+For k = 0 To MAX_PARALLEL - 1
+If InStr(1, cmdLine, GetWorkerProfileName(k), vbTextCompare) > 0 Then
+pids.Add CLng(p.ProcessId)
+Exit For
+End If
+Next k
+Next p
+End Function
+
+' Asks each visible window of these processes to close, as its X button
+' would (WM_CLOSE), so Edge shuts down normally. Returns how many.
+Private Function PostCloseToWindowsOf(ByVal pids As Collection) As Long
+#If VBA7 Then
+Dim h As LongPtr, wins() As LongPtr
+#Else
+Dim h As Long, wins() As Long
+#End If
+Dim winCount As Long, pid As Long, p As Variant, k As Long
+On Error Resume Next
+If pids Is Nothing Then Exit Function
+If pids.count = 0 Then Exit Function
+ReDim wins(0 To 63)
+h = FindWindowEx(0, 0, "Chrome_WidgetWin_1", vbNullString)
+Do While h <> 0 And winCount < 64
+If IsWindowVisible(h) <> 0 Then
+pid = 0
+GetWindowThreadProcessId h, pid
+For Each p In pids
+If CLng(p) = pid Then
+wins(winCount) = h
+winCount = winCount + 1
+Exit For
+End If
+Next p
+End If
+h = FindWindowEx(0, h, "Chrome_WidgetWin_1", vbNullString)
+Loop
+' Listed first and closed after, so a window going away can't cut the
+' walk short.
+For k = 0 To winCount - 1
+PostMessage wins(k), WM_CLOSE, 0, 0
+Next k
+PostCloseToWindowsOf = winCount
+End Function
+
+' Closes every worker Edge the way a user would and waits for it to go:
+' visible windows are asked to close, then up to waitSec for the
+' processes to exit - waitNoWindowSec when none had a window (headless
+' leftovers, or windows the analyst already closed while Edge is still
+' shutting down). Whatever is left after that is ended by force.
+Private Sub CloseWorkerBrowsers(ByVal waitSec As Long, ByVal waitNoWindowSec As Long, _
+ByVal tag As String)
+Dim pids As Collection, asked As Long, limitSec As Long, startT As Date, w As Long
+On Error Resume Next
+Set pids = WorkerEdgePids()
+If pids.count = 0 Then Exit Sub
+asked = PostCloseToWindowsOf(pids)
+If asked > 0 Then limitSec = waitSec Else limitSec = waitNoWindowSec
+LogStep tag & ": " & pids.count & " worker Edge process(es) running, " & asked & _
+" window(s) asked to close - waiting up to " & limitSec & "s for a normal exit"
+startT = Now
+Do
+SmartWait 1, True
+Set pids = WorkerEdgePids()
+If pids.count = 0 Then Exit Do
+If DateDiff("s", startT, Now) >= limitSec Then Exit Do
+Loop
+If pids.count = 0 Then
+LogStep tag & ": worker Edge closed normally after " & DateDiff("s", startT, Now) & "s"
+Else
+For w = 0 To MAX_PARALLEL - 1
+KillEdgeWorkerProcesses w
+Next w
+SmartWait 1, True
+LogStep tag & ": " & pids.count & " worker Edge process(es) still running after " & _
+limitSec & "s - ended by force"
+End If
+End Sub
+
+' A worker profile's cookie file - size and time saved - for the log
+' around the solve windows: did what was done there reach the disk?
+Private Function CookieStoreStamp(ByVal workerIdx As Long) As String
+Dim p As String
+CookieStoreStamp = "no cookie file"
+p = GetWorkerProfilePath(workerIdx) & "\Default\Network\Cookies"
+On Error Resume Next
+If Len(Dir(p, vbHidden Or vbSystem)) = 0 Then Exit Function
+CookieStoreStamp = Format$(FileLen(p), "#,##0") & " B, saved " & Format$(FileDateTime(p), "hh:nn:ss")
+End Function
+
+' True when worker w's profile is free for a new Edge: the Edge of its
+' last search has exited, so the "lockfile" Edge keeps in the profile
+' folder while it runs is gone. If it is still there: wait, up to
+' PROFILE_RELEASE_WAIT_SEC from the first check that found it, then end
+' that Edge by force; a lockfile still there on the check after that is
+' stale, and the search goes ahead anyway.
+Private Function WorkerProfileReady(ByVal w As Long, ByRef waitSince() As Date, _
+ByRef forced() As Boolean) As Boolean
+Dim held As Boolean
+On Error Resume Next
+held = (Len(Dir(GetWorkerProfilePath(w) & "\lockfile", vbHidden Or vbSystem)) > 0)
+On Error GoTo 0
+If Not held Or forced(w) Then
+If held Then LogStep "  PROFILE w" & w & ": lockfile still there after its Edge was ended - going ahead"
+waitSince(w) = #12:00:00 AM#
+forced(w) = False
+WorkerProfileReady = True
+Exit Function
+End If
+If waitSince(w) = #12:00:00 AM# Then
+waitSince(w) = Now
+ElseIf DateDiff("s", waitSince(w), Now) >= PROFILE_RELEASE_WAIT_SEC Then
+KillEdgeWorkerProcesses w
+forced(w) = True
+LogStep "  PROFILE w" & w & ": the last search's Edge was still running " & _
+PROFILE_RELEASE_WAIT_SEC & "s on - ended it"
+End If
+End Function
+
+' Logs the Edge policies that throw cookies away - and with them the
+' privacy page accepted in the windows: DefaultCookiesSetting 2 (no
+' cookies) or 4 (cookies last only until Edge closes),
+' ClearBrowsingDataOnExit, ForceEphemeralProfiles, and google or "*" in
+' CookiesSessionOnlyForUrls / CookiesBlockedForUrls. Registry reads only.
+Private Sub LogEdgeCookiePolicies()
+Dim wsh As Object, roots As Variant, polNames As Variant, lists As Variant
+Dim r As Variant, nm As Variant, lst As Variant
+Dim v As Variant, found As String, k As Long
+On Error Resume Next
+m_edgeDropsCookies = False
+Set wsh = CreateObject("WScript.Shell")
+If wsh Is Nothing Then Exit Sub
+roots = Array("HKLM\SOFTWARE\Policies\Microsoft\Edge\", "HKCU\SOFTWARE\Policies\Microsoft\Edge\")
+polNames = Array("DefaultCookiesSetting", "ClearBrowsingDataOnExit", "ForceEphemeralProfiles")
+lists = Array("CookiesSessionOnlyForUrls", "CookiesBlockedForUrls")
+For Each r In roots
+For Each nm In polNames
+Err.Clear
+v = Empty
+v = wsh.RegRead(CStr(r) & CStr(nm))
+If Err.Number = 0 Then
+found = found & " " & Left$(CStr(r), 4) & ":" & CStr(nm) & "=" & CStr(v)
+If CStr(nm) = "DefaultCookiesSetting" Then
+If CStr(v) = "2" Or CStr(v) = "4" Then m_edgeDropsCookies = True
+ElseIf CStr(v) = "1" Then
+m_edgeDropsCookies = True
+End If
+End If
+Next nm
+For Each lst In lists
+For k = 1 To 10
+Err.Clear
+v = Empty
+v = wsh.RegRead(CStr(r) & CStr(lst) & "\" & k)
+If Err.Number <> 0 Then Exit For
+found = found & " " & Left$(CStr(r), 4) & ":" & CStr(lst) & "\" & k & "=" & CStr(v)
+If InStr(1, CStr(v), "google", vbTextCompare) > 0 Or Trim$(CStr(v)) = "*" Then m_edgeDropsCookies = True
+Next k
+Next lst
+Next r
+If found = "" Then found = " none of DefaultCookiesSetting, ClearBrowsingDataOnExit, " & _
+"ForceEphemeralProfiles, CookiesSessionOnlyForUrls or CookiesBlockedForUrls is set"
+If m_edgeDropsCookies Then found = found & " - Edge throws cookies away, so Google's " & _
+"privacy page accepted in the windows can't be kept"
+LogStep "EDGE POLICY:" & found
+End Sub
+
+' ==================================================================
+' Google's privacy page in a saved PDF (v4.2)
+' ==================================================================
+
+' A whole file as bytes; False if it can't be read just now (Edge may
+' still be writing it).
+Private Function ReadFileBytes(ByVal path As String, ByRef b() As Byte) As Boolean
+Dim f As Integer, n As Long
+On Error GoTo CannotRead
+f = FreeFile
+Open path For Binary Access Read Shared As #f
+n = LOF(f)
+If n > 0 Then
+ReDim b(0 To n - 1)
+Get #f, 1, b
+ReadFileBytes = True
+End If
+Close #f
+f = 0
+Exit Function
+CannotRead:
+Resume CloseUp
+CloseUp:
+On Error Resume Next
+If f <> 0 Then Close #f
+ReadFileBytes = False
+End Function
+
+' Which of the privacy page's markers these PDF bytes carry ("" = none),
+' searched byte for byte (InStrB), so no code page is involved.
+Private Function ConsentMarkersIn(ByRef b() As Byte) As String
+Dim s As String, marks As Variant, m As Variant, found As String
+s = b
+marks = Array("consent.google.com", "utm_source=ucb")
+For Each m In marks
+If InStrB(1, s, StrConv(CStr(m), vbFromUnicode)) > 0 Then
+If found <> "" Then found = found & ", "
+found = found & CStr(m)
+End If
+Next m
+ConsentMarkersIn = found
+End Function
+
+' What a saved PDF shows of Google's privacy page, read from the file
+' alone (no Edge launch): "" = nothing (or the check is off -
+' CONSENT_DETECT_ENABLED), "?" = the file can't be read just now, else
+' the signs it carries: "title" (it is titled "Before you continue...",
+' so it IS the privacy page) and/or "links: ..." (the privacy page's
+' links). titleHit says whether the title was one of them. Both together
+' show the links do mark the privacy page, for the rest of the run.
+Private Function PdfPrivacyEvidence(ByVal pdfPath As String, ByRef titleHit As Boolean) As String
+Dim b() As Byte, links As String, ev As String
+titleHit = False
+If Not CONSENT_DETECT_ENABLED Then Exit Function
+If Not ReadFileBytes(pdfPath, b) Then
+PdfPrivacyEvidence = "?"
+Exit Function
+End If
+titleHit = TitleIsPrivacyPage(PdfTitleOf(b))
+links = ConsentMarkersIn(b)
+If titleHit And links <> "" Then
+If Not m_linksConfirmed Then LogStep "PRIVACY CHECK: a page titled as Google's privacy " & _
+"page also carries its links - link matches confirmed for this run"
+m_linksConfirmed = True
+m_linksRefuted = False
+End If
+If titleHit Then ev = "title"
+If links <> "" Then
+If titleHit Then ev = ev & " + "
+ev = ev & "links: " & links
+End If
+PdfPrivacyEvidence = ev
+End Function
+
+' True when that evidence means the privacy page: always with the title;
+' with the links alone, unless the analyst said this run that the page
+' didn't show when they matched (m_linksRefuted).
+Private Function EvidenceIsPrivacyPage(ByVal ev As String, ByVal titleHit As Boolean) As Boolean
+If ev = "" Or ev = "?" Then Exit Function
+EvidenceIsPrivacyPage = titleHit Or Not m_linksRefuted
+End Function
+
+' Google's privacy page is titled "Before you continue to Google" (with
+' hl=en; "...to Google Search" on some versions); a results page is
+' "<search> - Google Search", so a search that happens to start with
+' those words doesn't count.
+Private Function TitleIsPrivacyPage(ByVal title As String) As Boolean
+Dim low As String
+low = LCase$(Trim$(Replace(title, ChrW(160), " ")))
+If Right$(low, 16) = " - google search" Then Exit Function
+TitleIsPrivacyPage = (Left$(low, 19) = "before you continue")
+End Function
+
+' The page title Edge wrote into a PDF - its first /Title, as "(...)"
+' with backslash escapes, or as "<FEFF...>" (UTF-16 hex) when it has
+' accents - or "" if there is none. Titles hold the search, so they are
+' only tested here, never written to the log.
+Private Function PdfTitleOf(ByRef b() As Byte) As String
+Dim s As String, p As Long, i As Long, last As Long, depth As Long
+Dim c As Long, v As Long, k As Long, out As String, hx As String
+On Error GoTo Done
+s = b
+p = InStrB(1, s, StrConv("/Title", vbFromUnicode))
+If p = 0 Then GoTo Done
+last = UBound(b)
+i = p + 5                               ' the byte after "/Title"
+Do While i <= last
+If b(i) <> 32 And b(i) <> 13 And b(i) <> 10 And b(i) <> 9 Then Exit Do
+i = i + 1
+Loop
+If i > last Then GoTo Done
+If b(i) = 40 Then                       ' ( literal string )
+depth = 1
+i = i + 1
+Do While i <= last And Len(out) < 400
+c = b(i)
+If c = 92 Then                      ' backslash escape
+i = i + 1
+If i > last Then Exit Do
+c = b(i)
+Select Case c
+Case 110: out = out & vbLf
+Case 114: out = out & vbCr
+Case 116: out = out & vbTab
+Case 98, 102, 10, 13                ' \b \f, and a line break (continuation)
+Case 48 To 55                       ' \ddd, octal
+v = c - 48
+k = 1
+Do While k < 3 And i < last
+If b(i + 1) < 48 Or b(i + 1) > 55 Then Exit Do
+i = i + 1
+v = v * 8 + (b(i) - 48)
+k = k + 1
+Loop
+out = out & Chr$(v And 255)
+Case Else: out = out & Chr$(c)      ' \( \) \\
+End Select
+ElseIf c = 40 Then
+depth = depth + 1
+out = out & "("
+ElseIf c = 41 Then
+depth = depth - 1
+If depth = 0 Then Exit Do
+out = out & ")"
+Else
+out = out & Chr$(c)
+End If
+i = i + 1
+Loop
+ElseIf b(i) = 60 Then                   ' <hex string>
+i = i + 1
+Do While i <= last And Len(hx) < 1600
+c = b(i)
+If c = 62 Then Exit Do
+If (c >= 48 And c <= 57) Or (c >= 65 And c <= 70) Or (c >= 97 And c <= 102) Then hx = hx & Chr$(c)
+i = i + 1
+Loop
+If Len(hx) Mod 2 = 1 Then hx = hx & "0"
+If UCase$(Left$(hx, 4)) = "FEFF" Then   ' UTF-16, big-endian
+For k = 5 To Len(hx) - 3 Step 4
+out = out & ChrW(HexValue(Mid$(hx, k, 4)))
+Next k
+Else
+For k = 1 To Len(hx) - 1 Step 2
+out = out & Chr$(HexValue(Mid$(hx, k, 2)))
+Next k
+End If
+End If
+Done:
+PdfTitleOf = out
+End Function
+
+' A string of hex digits as a number ("00FC" -> 252).
+Private Function HexValue(ByVal h As String) As Long
+Dim k As Long, c As Long
+For k = 1 To Len(h)
+c = Asc(UCase$(Mid$(h, k, 1)))
+If c >= 65 Then c = c - 55 Else c = c - 48
+HexValue = HexValue * 16 + c
+Next k
+End Function
+
+' True if a saved PDF is Google's privacy page rather than results.
+Private Function PdfIsConsentPage(ByVal pdfPath As String) As Boolean
+Dim ev As String, titleHit As Boolean
+ev = PdfPrivacyEvidence(pdfPath, titleHit)
+PdfIsConsentPage = EvidenceIsPrivacyPage(ev, titleHit)
+End Function
+
+' Pages in a PDF: the largest "/Count n" in it (the page tree's total).
+Private Function PdfPageCount(ByRef b() As Byte) As Long
+Dim s As String, pat As String, p As Long, q As Long, v As Long, best As Long
+s = b
+pat = StrConv("/Count ", vbFromUnicode)
+p = InStrB(1, s, pat)
+Do While p > 0
+q = p - 1 + LenB(pat)
+v = 0
+Do While q <= UBound(b)
+If b(q) < 48 Or b(q) > 57 Or v > 100000 Then Exit Do
+v = v * 10 + (b(q) - 48)
+q = q + 1
+Loop
+If v > best Then best = v
+p = InStrB(p + 1, s, pat)
+Loop
+PdfPageCount = best
+End Function
+
+' Remembers a search that came back as the privacy page (each once).
+Private Sub NoteConsentSearch(ByVal label As String, ByVal desc As String)
+On Error Resume Next
+If m_consentSearches Is Nothing Then Set m_consentSearches = New Collection
+m_consentSearches.Add label & " - " & desc, label & "|" & desc
+End Sub
+
+Private Function ConsentSearchCount() As Long
+If Not m_consentSearches Is Nothing Then ConsentSearchCount = m_consentSearches.count
+End Function
+
+' Up to maxItems lines "  - item", then "  ...and N more".
+Private Function ListLines(ByVal items As Collection, ByVal maxItems As Long) As String
+Dim k As Long, s As String
+If items Is Nothing Then Exit Function
+For k = 1 To items.count
+If k > maxItems Then
+s = s & vbCrLf & "  ...and " & (items.count - maxItems) & " more"
+Exit For
+End If
+If k > 1 Then s = s & vbCrLf
+s = s & "  - " & CStr(items(k))
+Next k
+ListLines = s
+End Function
+
+' The searches still on Google's privacy page after the run ("entity -
+' search"): a CONSENT_FLAG_SUFFIX file on disk and no good result.
+Private Function ConsentFlaggedSearches(ByVal tasks As Collection) As Collection
+Dim c As New Collection, k As Long, task As Variant, hasFlag As Boolean
+Set ConsentFlaggedSearches = c
+If tasks Is Nothing Then Exit Function
+On Error Resume Next
+For k = 1 To tasks.count
+task = tasks(k)
+hasFlag = False
+hasFlag = (Len(Dir(FlagPathWithSuffix(CStr(task(1)), CONSENT_FLAG_SUFFIX))) > 0)
+If hasFlag Then
+If Not TaskHasGoodResult(task) Then c.Add CStr(task(4)) & " - " & CStr(task(3))
+End If
+Next k
+End Function
+
+' What to tell the analyst about searches left on the privacy page.
+Private Function ConsentAdvice() As String
+If m_edgeDropsCookies Then
+ConsentAdvice = "Edge on this machine is set by policy to throw cookies away, so " & _
+"accepting Google's privacy page can't be kept between searches (EDGE POLICY " & _
+"line in %TEMP%\osint_debug.log). Re-run these in Visible mode."
+ElseIf m_consentSolves > 0 Then
+ConsentAdvice = "The page came back even after it was accepted in the browser " & _
+"windows, so the search browser isn't keeping it. Re-run these in Visible " & _
+"mode; %TEMP%\osint_debug.log has the details."
+Else
+ConsentAdvice = "Accept Google's privacy page in both Profile Warm-Up windows, " & _
+"close them, then re-run just these."
+End If
+End Function
+
+' The kind of search a result file holds, from its name:
+' "<case>_<alert>_Customer_8_Address 2 p2.pdf" -> "Address"
+' (flag suffix, page and address/phone/email numbering dropped).
+Private Function SearchKindOf(ByVal fileName As String) As String
+Dim s As String, p As Long, tail As String, pass As Long
+s = fileName
+If LCase$(Right$(s, 4)) = ".pdf" Then s = Left$(s, Len(s) - 4)
+s = Replace(s, CAPTCHA_FLAG_SUFFIX, "")
+s = Replace(s, CONSENT_FLAG_SUFFIX, "")
+p = InStrRev(s, "_")
+If p > 0 Then s = Mid$(s, p + 1)
+' " p2" (page), then " 2" (second address / phone / email).
+For pass = 1 To 2
+p = InStrRev(s, " ")
+If p = 0 Then Exit For
+tail = Mid$(s, p + 1)
+If pass = 1 And LCase$(Left$(tail, 1)) = "p" Then tail = Mid$(tail, 2)
+If Len(tail) = 0 Or Not IsNumeric(tail) Then Exit For
+s = Left$(s, p - 1)
+Next pass
+SearchKindOf = s
+End Function
+
+'==================================================================
+' CheckSearchPdfsForPrivacyPage  -  optional, from Alt+F8.
+'
+' The searches check every PDF themselves; this shows what that check
+' finds in an OSDD Searches folder already on disk: which PDFs carry
+' Google's privacy page's title or links ("Before you continue to
+' Google"), with a count for each kind of search. Read-only: nothing is
+' renamed, moved or deleted.
+'==================================================================
+Public Sub CheckSearchPdfsForPrivacyPage()
+Dim desk As String, ecm As String, startAt As String, folder As String
+Dim pdfNames As New Collection, fn As String, k As Long, j As Long
+Dim b() As Byte, mk As String, kind As String, sizeKb As Long, pageCount As Long, links As String
+Dim kindName() As String, kindAll() As Long, kindHit() As Long, kindCount As Long, idx As Long
+Dim hits As Long, hitLines As String, report As String
+
+On Error GoTo Fail
+desk = Environ$("USERPROFILE") & "\OneDrive - Community Federal Savings Bank\Desktop"
+If Len(Dir(desk, vbDirectory)) = 0 Then desk = Environ$("USERPROFILE") & "\Desktop"
+startAt = desk & "\"
+On Error Resume Next
+ecm = SanitizeFileNamePart(Trim$(CStr(ThisWorkbook.Sheets("Sheet1").Range("J9").Value)))
+If Len(ecm) > 0 Then
+If Len(Dir(desk & "\" & ecm & "\OSDD Searches", vbDirectory)) > 0 Then
+startAt = desk & "\" & ecm & "\OSDD Searches\"
+End If
+End If
+On Error GoTo Fail
+
+With Application.FileDialog(4)   ' 4 = msoFileDialogFolderPicker
+.Title = "Pick the OSDD Searches folder to check"
+.InitialFileName = startAt
+If .Show <> -1 Then Exit Sub
+folder = .SelectedItems(1)
+End With
+If Right$(folder, 1) = "\" Then folder = Left$(folder, Len(folder) - 1)
+
+fn = Dir(folder & "\*.pdf")
+Do While Len(fn) > 0
+pdfNames.Add fn
+fn = Dir()
+Loop
+If pdfNames.count = 0 Then
+MsgBox "There are no PDFs in:" & vbCrLf & folder, vbInformation, "Privacy Page Check"
+Exit Sub
+End If
+
+ReDim kindName(1 To pdfNames.count)
+ReDim kindAll(1 To pdfNames.count)
+ReDim kindHit(1 To pdfNames.count)
+For k = 1 To pdfNames.count
+fn = CStr(pdfNames(k))
+kind = SearchKindOf(fn)
+idx = 0
+For j = 1 To kindCount
+If kindName(j) = kind Then
+idx = j
+Exit For
+End If
+Next j
+If idx = 0 Then
+kindCount = kindCount + 1
+idx = kindCount
+kindName(idx) = kind
+End If
+kindAll(idx) = kindAll(idx) + 1
+
+mk = ""
+pageCount = 0
+If ReadFileBytes(folder & "\" & fn, b) Then
+links = ConsentMarkersIn(b)
+If TitleIsPrivacyPage(PdfTitleOf(b)) Then mk = "title"
+If links <> "" Then mk = mk & IIf(mk = "", "", " + ") & "links: " & links
+pageCount = PdfPageCount(b)
+End If
+sizeKb = (FileLen(folder & "\" & fn) + 1023) \ 1024
+If mk <> "" Then
+hits = hits + 1
+kindHit(idx) = kindHit(idx) + 1
+If hits <= 20 Then
+hitLines = hitLines & vbCrLf & "  " & fn & "  (" & sizeKb & " KB, " & pageCount & _
+" page(s); " & mk & ")"
+End If
+End If
+LogStep "PRIVACY PAGE CHECK: " & fn & " - " & sizeKb & " KB, " & pageCount & " page(s) - " & _
+IIf(mk = "", "results", "PRIVACY PAGE (" & mk & ")")
+Next k
+If hits > 20 Then hitLines = hitLines & vbCrLf & "  ...and " & (hits - 20) & " more"
+
+report = folder & vbCrLf & vbCrLf & pdfNames.count & " PDF(s) read: " & hits & " " & _
+IIf(hits = 1, "is", "are") & " Google's privacy page ('Before you continue to Google'), " & _
+"not search results."
+report = report & vbCrLf & vbCrLf & "Privacy page / all, by kind of search:"
+For j = 1 To kindCount
+report = report & vbCrLf & "  " & kindName(j) & ": " & kindHit(j) & " / " & kindAll(j)
+Next j
+If hits > 0 Then
+report = report & vbCrLf & vbCrLf & "Privacy-page files:" & hitLines
+Else
+report = report & vbCrLf & vbCrLf & "If one of these PDFs does show Google's privacy " & _
+"page, this check doesn't recognise that version of the page yet."
+End If
+TopMostMsgBox report, "Privacy Page Check", MB_OK Or MB_ICONINFO
+Exit Sub
+Fail:
+MsgBox "Couldn't check the folder." & vbCrLf & "Error " & Err.Number & ": " & Err.Description, _
+vbExclamation, "Privacy Page Check"
+End Sub
+
 Private Function GetEdgePath() As String
 Dim candidates As Variant, p As Variant
 candidates = Array( _
@@ -2917,8 +3879,7 @@ On Error Resume Next
 If Dir(outPath) <> "" Then Kill outPath
 On Error GoTo Fallback
 
-baseURL = "https://www.google.com/search?q=" & URLEncode(query) & "&num=100&hl=en"
-If PageNum > 1 Then baseURL = baseURL & "&start=" & ((PageNum - 1) * 10)
+baseURL = SearchURL(query, PageNum)
 
 ' Headless --dump-dom, stdout redirected to a file via cmd. Hidden.
 cmd = "cmd.exe /c " & Q & Q & edgeExe & Q & _
@@ -3029,8 +3990,7 @@ Dim hwndDialog As Long, hEdge As Long
 PrintSearchToPDF_Interactive = False
 isFileReady = False
 
-baseURL = "https://www.google.com/search?q=" & URLEncode(query) & "&num=100&hl=en"
-If PageNum > 1 Then baseURL = baseURL & "&start=" & ((PageNum - 1) * 10)
+baseURL = SearchURL(query, PageNum)
 StartSearch:
 On Error Resume Next
 If Dir(savePath) <> "" Then Kill savePath
@@ -3929,11 +4889,14 @@ Private Function CsvField(ByVal s As String) As String
     CsvField = """" & Replace(s, """", """""") & """"
 End Function
 
-' The Google URL a search is printed from - the same one the PDF workers
-' build (num=100, hl=en, page 2 from result 11).
+' The Google URL a search is printed from (num=100, hl=en, page 2 from
+' result 11). Every search builds it here - the headless workers, Visible
+' mode and the search log - so the log shows the URL actually printed.
 Private Function SearchURL(ByVal query As String, ByVal pageNum As Long) As String
     SearchURL = "https://www.google.com/search?q=" & URLEncode(query) & "&num=100&hl=en"
     If pageNum > 1 Then SearchURL = SearchURL & "&start=" & ((pageNum - 1) * 10)
+    ' See CONSENT_SKIP_PARAM_ENABLED (v4.2).
+    If CONSENT_SKIP_PARAM_ENABLED Then SearchURL = SearchURL & "&ucbcb=1"
 End Function
 
 '==================================================================

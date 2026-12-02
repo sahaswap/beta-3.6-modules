@@ -150,10 +150,12 @@ End Sub
 
 '------------------------------------------------------------------
 ' Button target. Opens one visible Edge window per worker profile on
-' a plain Google search so the analyst can accept consent / clear
-' any on-screen check by hand, warming those profiles' cookies for
-' the headless batch. Launches Edge directly (not via cmd/start) so
-' there's no console flash and no shell-escaping of the URL's '&'.
+' a plain Google search so the analyst can accept Google's privacy page
+' ("Before you continue to Google") / clear any on-screen check by hand,
+' warming those profiles' cookies for the headless batch. Edge saves
+' them to the profile when the window is closed, so the message asks
+' for that. Launches Edge directly (not via cmd/start) so there's no
+' console flash and no shell-escaping of the URL's '&'.
 '------------------------------------------------------------------
 Sub WarmUpWorkerProfiles()
 On Error Resume Next
@@ -175,6 +177,7 @@ For w = 0 To WORKER_COUNT - 1
 profilePath = Environ$("LOCALAPPDATA") & "\OSINT_EdgeWorker_" & w
 cmd = firstToken & _
 " --user-data-dir=""" & profilePath & """" & _
+" --no-first-run --no-default-browser-check" & _
 " --window-size=1024,768" & _
 " --window-position=" & (w * 80) & ",60" & _
 " """ & url & """"
@@ -183,9 +186,10 @@ opened = opened + 1
 Next w
 
 MsgBox "Opened " & opened & " warm-up window(s)." & vbCrLf & vbCrLf & _
-"In each one: accept the cookie/consent prompt and complete any on-screen " & _
-"check, then close the window. That leaves the worker profiles warmed up " & _
-"for the next search run.", vbInformation, "Warm-Up Windows Opened"
+"In EACH one: accept Google's privacy page ('Before you continue to Google') " & _
+"and complete any on-screen check, then let the results load." & vbCrLf & vbCrLf & _
+"Then CLOSE the window - closing it is what saves this into the profile the " & _
+"searches use. Do this before starting the searches.", vbInformation, "Warm-Up Windows Opened"
 
 On Error GoTo 0
 End Sub
