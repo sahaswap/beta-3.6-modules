@@ -6663,13 +6663,19 @@ End Sub
 ' The EN export's Non Alerted Transaction sheet - in the "...Combined Alerted &
 ' Non Alerted Transactions" file it saved in the case folder - as an array
 ' with its header row; Empty when there is none (or it holds only a note).
+' The export leaves that file open and it stays open (v4.6): the open copy is
+' found by its file name, because on a Desktop kept in OneDrive Excel gives an
+' open file's FullName as a web address, not its folder path. Only a copy
+' opened here is closed again.
 Private Function EcmNonAlertedRows(ByVal caseDir As String) As Variant
-    Dim path As String, wb As Workbook, opened As Boolean, sh As Worksheet, nR As Long, nC As Long
+    Dim path As String, combinedName As String, wb As Workbook, opened As Boolean
+    Dim sh As Worksheet, nR As Long, nC As Long
     On Error GoTo Done
     path = EcmNewestOf(caseDir, "*_Combined Alerted & Non Alerted Transactions.xls*", 0)
     If path = "" Then Exit Function
+    combinedName = Mid$(path, InStrRev(path, "\") + 1)
     For Each wb In Workbooks
-        If StrComp(wb.fullName, path, vbTextCompare) = 0 Then Exit For
+        If StrComp(wb.Name, combinedName, vbTextCompare) = 0 Then Exit For
     Next wb
     If wb Is Nothing Then
         Set wb = Workbooks.Open(path, ReadOnly:=True, UpdateLinks:=False)
