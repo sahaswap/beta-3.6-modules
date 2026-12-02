@@ -875,8 +875,10 @@ Private Sub BuildOsddSearchMatrix()
     kinds = Array("Google name", "Address", "Name + Address", "Other Address 1", "Name + Other Address 1", _
         "Other Address 2", "Name + Other Address 2", "Other Address 3", "Name + Other Address 3", _
         "Phone", "Email", "Negative News, page 1", "Negative News, page 2")
-    fileKinds = Array("Google", "Address", "Google+Address", "Address 2", "Google+Address 2", _
-        "Address 3", "Google+Address 3", "Address 4", "Google+Address 4", _
+    ' The names OSDD Search saves its files under, as the naming checklist has
+    ' them (Module2 v4.8).
+    fileKinds = Array("Name", "Address", "Name+Address", "Additional Address 2", "Name+Additional Address 2", _
+        "Additional Address 3", "Name+Additional Address 3", "Additional Address 4", "Name+Additional Address 4", _
         "Telephone", "Email", "Negative News 1", "Negative News 2")
 
     For b = 0 To 5

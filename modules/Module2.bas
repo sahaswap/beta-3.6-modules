@@ -863,6 +863,10 @@ Next i
 ' documentation the Operating Manual asks for.
 WriteSearchLog allTasks, mainFolderPath & "\" & baseFileName & "_OSDD Search Log.csv"
 
+' Files an earlier version saved under the old search names take the
+' checklist's names first (v4.8), so the gap-fill below finds them.
+RenameOldSearchFiles allTasks
+
 ' ---- Gap-fill: offer to run ONLY what's missing/failed ----
 ' Only asked when the case folder already holds results from a
 ' previous attempt, so a first run is never interrupted by it.
@@ -3265,7 +3269,7 @@ GetWorkerProfilePath = Environ("LOCALAPPDATA") & "\" & GetWorkerProfileName(work
 End Function
 
 ' Inserts a suffix just before the file extension so a flagged PDF
-' ("..._Google.pdf" -> "..._Google_CAPTCHA_UNRESOLVED.pdf") is
+' ("..._Name.pdf" -> "..._Name_CAPTCHA_UNRESOLVED.pdf") is
 ' visually unmistakable in the case folder and can never collide
 ' with the plain expected filename a downstream success-check
 ' looks for.
@@ -3804,8 +3808,10 @@ End If
 End Function
 
 ' The kind of search a result file holds, from its name:
-' "<case>_<alert>_Customer_8_Address 2 p2.pdf" -> "Address"
-' (flag suffix, page and address/phone/email numbering dropped).
+' "<case>_<alert>_Customer_9_Negative News 2.pdf" -> "Negative News",
+' "..._Customer_4_Additional Address 2.pdf" -> "Additional Address" (flag
+' suffix, page and address/phone/email numbering dropped - and the " p2" of
+' names from before v4.8).
 Private Function SearchKindOf(ByVal fileName As String) As String
 Dim s As String, p As Long, tail As String, pass As Long
 s = fileName
@@ -3814,7 +3820,8 @@ s = Replace(s, CAPTCHA_FLAG_SUFFIX, "")
 s = Replace(s, CONSENT_FLAG_SUFFIX, "")
 p = InStrRev(s, "_")
 If p > 0 Then s = Mid$(s, p + 1)
-' " p2" (page), then " 2" (second address / phone / email).
+' The page (" 2", or " p2" before v4.8), then " 2" (second address / phone /
+' email).
 For pass = 1 To 2
 p = InStrRev(s, " ")
 If p = 0 Then Exit For
@@ -4956,7 +4963,13 @@ End Sub
 '   - Negative News: the procedure string with the Negative News name - the
 '     name typed in W, or else the name as recorded without its legal
 '     extension (LLC, Inc...), every other word kept.
-' Files: <prefix><n>_<kind>.pdf, page 2 as "<kind> p2".
+' Files: <prefix><n>_<kind>.pdf, named as the naming checklist has them
+' (v4.8): Name, Address, Name+Address, Additional Address <m> and
+' Name+Additional Address <m> (m = 2, 3, 4 - the second address on),
+' Telephone, Email, and Negative News 1 and Negative News 2 - a search that
+' saves more than one page numbers each "<kind> <page>". Files saved under the
+' old names (Google, Google+Address, Address <m>, Negative News p2...) are
+' renamed to these when the case is run again (RenameOldSearchFiles).
 ' ==========================================================
 Private Sub QueueEntitySearches(ByVal tasks As Collection, ByVal folder As String, _
     ByVal prefix As String, ByVal label As String, ByVal fullName As String, _
@@ -4968,7 +4981,7 @@ Private Sub QueueEntitySearches(ByVal tasks As Collection, ByVal folder As Strin
     If fullName = "" Then Exit Sub
     n = 1
 
-    QueueSearch tasks, fullName, folder, prefix, n, "Google", "Google name", label, SEARCH_PAGES
+    QueueSearch tasks, fullName, folder, prefix, n, "Name", "Name", label, SEARCH_PAGES
 
     Set addrs = New Collection
     If mainAddr <> "" Then addrs.Add mainAddr
@@ -4981,9 +4994,10 @@ Private Sub QueueEntitySearches(ByVal tasks As Collection, ByVal folder As Strin
     For Each item In addrs
         k = k + 1
         tag = IIf(k = 1, "", " " & k)
-        QueueSearch tasks, CStr(item), folder, prefix, n, "Address" & tag, "Address" & tag, label, SEARCH_PAGES
-        QueueSearch tasks, fullName & " + " & CStr(item), folder, prefix, n, "Google+Address" & tag, _
-            "Name + Address" & tag, label, SEARCH_PAGES
+        QueueSearch tasks, CStr(item), folder, prefix, n, IIf(k = 1, "Address", "Additional Address" & tag), _
+            "Address" & tag, label, SEARCH_PAGES
+        QueueSearch tasks, fullName & " + " & CStr(item), folder, prefix, n, _
+            IIf(k = 1, "Name+Address", "Name+Additional Address" & tag), "Name + Address" & tag, label, SEARCH_PAGES
     Next item
 
     If Not phones Is Nothing Then
@@ -5012,16 +5026,74 @@ End Sub
 
 ' One search, queued once per page: Array(query, savePath, page,
 ' description, entity label) - the task shape RunSearchBatch expects.
+' A search of more than one page numbers its files "<kind> 1", "<kind> 2"
+' (v4.8; page 1 had no number and page 2 was "<kind> p2").
 Private Sub QueueSearch(ByVal tasks As Collection, ByVal query As String, ByVal folder As String, _
     ByVal prefix As String, ByRef n As Long, ByVal kind As String, ByVal desc As String, _
     ByVal label As String, ByVal pages As Long)
     Dim p As Long
     For p = 1 To pages
-        tasks.Add Array(query, folder & "\" & prefix & n & "_" & kind & IIf(p > 1, " p" & p, "") & ".pdf", _
+        tasks.Add Array(query, folder & "\" & prefix & n & "_" & kind & IIf(pages > 1, " " & p, "") & ".pdf", _
             p, desc & " page " & p, label)
         n = n + 1
     Next p
 End Sub
+
+' Searches an earlier version saved under the old names - Google,
+' Google+Address, Address <m>, Google+Address <m>, Negative News and Negative
+' News p2 - take this version's names (v4.8), keeping their number, so a
+' re-run finds them and the folder doesn't hold both names for the PDF merge.
+' Only where the new name isn't there yet; flagged copies too. Counts are
+' logged, never names.
+Private Sub RenameOldSearchFiles(ByVal tasks As Collection)
+    Dim i As Long, a As Variant, newPath As String, oldPath As String, suf As Variant, moved As Long
+    On Error Resume Next
+    For i = 1 To tasks.count
+        a = tasks(i)
+        newPath = CStr(a(1))
+        oldPath = OldSearchPath(newPath)
+        If oldPath <> "" Then
+            For Each suf In Array("", CAPTCHA_FLAG_SUFFIX, CONSENT_FLAG_SUFFIX)
+                If Dir(FlagPathWithSuffix(oldPath, CStr(suf))) <> "" Then
+                    If Dir(FlagPathWithSuffix(newPath, CStr(suf))) = "" Then
+                        Err.Clear
+                        Name FlagPathWithSuffix(oldPath, CStr(suf)) As FlagPathWithSuffix(newPath, CStr(suf))
+                        If Err.Number = 0 Then moved = moved + 1
+                    End If
+                End If
+            Next suf
+        End If
+    Next i
+    Err.Clear
+    If moved > 0 Then LogStep "NAMES: " & moved & " file(s) saved under the old search names renamed " & _
+        "to the naming checklist's (v4.8)"
+End Sub
+
+' The name an earlier version gave a search file (v4.8): "..._1_Name.pdf" ->
+' "..._1_Google.pdf", "..._5_Name+Additional Address 2.pdf" ->
+' "..._5_Google+Address 2.pdf", "..._9_Negative News 2.pdf" ->
+' "..._9_Negative News p2.pdf"; "" for a name that didn't change.
+Private Function OldSearchPath(ByVal newPath As String) As String
+    Dim p As Long, kind As String, oldKind As String
+    If LCase$(Right$(newPath, 4)) <> ".pdf" Then Exit Function
+    p = InStrRev(newPath, "_")
+    If p = 0 Then Exit Function
+    kind = Mid$(newPath, p + 1, Len(newPath) - p - 4)
+    If kind = "Name" Then
+        oldKind = "Google"
+    ElseIf kind = "Name+Address" Then
+        oldKind = "Google+Address"
+    ElseIf Left$(kind, 19) = "Additional Address " Then
+        oldKind = "Address " & Mid$(kind, 20)
+    ElseIf Left$(kind, 24) = "Name+Additional Address " Then
+        oldKind = "Google+Address " & Mid$(kind, 25)
+    ElseIf kind = "Negative News 1" Then
+        oldKind = "Negative News"
+    ElseIf Left$(kind, 14) = "Negative News " Then
+        oldKind = "Negative News p" & Mid$(kind, 15)
+    End If
+    If oldKind <> "" Then OldSearchPath = Left$(newPath, p) & oldKind & ".pdf"
+End Function
 
 ' Telephone numbers / email addresses from one box: entries separated by
 ' semicolons; one with an "@" is an email, the rest are phones.
