@@ -28,6 +28,12 @@ Option Explicit
 ' Direct Win32 imports - we reach past the VBA wrappers for things
 ' like foreground windows and modal dialogs because the wrappers
 ' don't behave well on locked-down / VDI hosts.
+' When the mouse or keyboard was last used (GetLastInputInfo), for Visible
+' mode's stop-and-ask (v4.7, AnalystActsWithin).
+Private Type LASTINPUTINFO
+cbSize As Long
+dwTime As Long
+End Type
 #If VBA7 Then
 Private Declare PtrSafe Function ShellExecute Lib "shell32.dll" Alias "ShellExecuteA" _
 (ByVal hwnd As LongPtr, ByVal lpOperation As String, ByVal lpFile As String, _
@@ -80,6 +86,8 @@ Private Declare PtrSafe Function lstrlenW Lib "kernel32" (ByVal lpString As Long
 Private Declare PtrSafe Sub MoveMemory Lib "kernel32" Alias "RtlMoveMemory" _
 (ByVal dest As LongPtr, ByVal src As LongPtr, ByVal bytes As LongPtr)
 Private Declare PtrSafe Sub Sleep Lib "kernel32" (ByVal dwMilliseconds As Long)
+Private Declare PtrSafe Function GetLastInputInfo Lib "user32" (ByRef plii As LASTINPUTINFO) As Long
+Private Declare PtrSafe Function GetTickCount Lib "kernel32" () As Long
 #Else
 Private Declare Function ShellExecute Lib "shell32.dll" Alias "ShellExecuteA" _
 (ByVal hwnd As Long, ByVal lpOperation As String, ByVal lpFile As String, _
@@ -129,6 +137,8 @@ Private Declare Function lstrlenW Lib "kernel32" (ByVal lpString As Long) As Lon
 Private Declare Sub MoveMemory Lib "kernel32" Alias "RtlMoveMemory" _
 (ByVal dest As Long, ByVal src As Long, ByVal bytes As Long)
 Private Declare Sub Sleep Lib "kernel32" (ByVal dwMilliseconds As Long)
+Private Declare Function GetLastInputInfo Lib "user32" (ByRef plii As LASTINPUTINFO) As Long
+Private Declare Function GetTickCount Lib "kernel32" () As Long
 #End If
 
 ' Win32 MessageBox flags used by TopMostMsgBox.
@@ -799,11 +809,18 @@ LogStep "STEP 3: OSDD inputs read from Sheet1"
 
 LogStep "STEP 3: before Starting Searches MsgBox"
 Application.StatusBar = "OSINT: Waiting for Starting-Searches confirmation..."
-TopMostMsgBox _
-"I'm going to run the searches now! Please keep your hands off the mouse " & _
+Dim startMsg As String
+startMsg = "I'm going to run the searches now! Please keep your hands off the mouse " & _
 "and keyboard so I don't get interrupted." & vbCrLf & vbCrLf & _
-"(If things go wrong, just hold down the ESC key for 2 seconds to stop me).", _
-"Starting Searches", MB_OK Or MB_ICONINFO
+"(If things go wrong, just hold down the ESC key for 2 seconds to stop me)."
+' v4.7: in Visible mode, using the mouse is how the analyst stops a search to
+' clear Google's check (PrintSearchToPDF_Interactive).
+If Not USE_HEADLESS Then startMsg = startMsg & vbCrLf & vbCrLf & _
+"Visible mode: if Google shows 'Verifying your request' or 'I'm not a robot', move " & _
+"the mouse as soon as you see it - I'll stop before saving that search and ask you " & _
+"to clear it. If Edge's print box is already open, close it with its Cancel button, " & _
+"not ESC (ESC stops the run)."
+TopMostMsgBox startMsg, "Starting Searches", MB_OK Or MB_ICONINFO
 LogStep "STEP 3: Starting Searches MsgBox dismissed -> proceeding to searches"
 
 ' Bail out if the drive is dangerously full, then flip Excel into
@@ -898,10 +915,13 @@ fastRescue.count & " search(es) didn't get a clean results page in " & modeName(
 "with few or no results, or Google's privacy page) and were saved with a '" & _
 CAPTCHA_FLAG_SUFFIX & "' or '" & CONSENT_FLAG_SUFFIX & "' tag." & vbCrLf & vbCrLf & _
 "Re-run just those " & fastRescue.count & " now in VISIBLE mode?" & vbCrLf & vbCrLf & _
-"Browser windows will open - keep your hands off the mouse and keyboard. If Google " & _
-"shows a check, the tool stops and asks you to clear it (click Continue, or tick " & _
-"'I'm not a robot'). Ones that succeed are saved under the normal name and their " & _
-"flagged files are deleted.", _
+"Browser windows will open - keep your hands off the mouse and keyboard, except " & _
+"to clear a check: if Google shows 'Verifying your request' or 'I'm not a robot', " & _
+"move the mouse as soon as you see it and the tool stops before saving and asks " & _
+"you to clear it (click Continue, or tick 'I'm not a robot'). If Edge's print box " & _
+"is already open, close it with its Cancel button, not ESC (ESC stops the run). It " & _
+"also asks when a saved page comes out small. Ones that succeed are saved under the " & _
+"normal name and their flagged files are deleted.", _
 "Finish Blocked Searches?", MB_YESNO Or MB_ICONQUESTION Or MB_TOPMOST)
 
 If rescueResp = IDYES Then
@@ -3983,7 +4003,14 @@ Next waitCounter
 ' Fallback: if the title-based match never fired (odd Edge build /
 ' locale), fall back to the first window of the class so we still try.
 If hEdge = 0 Then hEdge = FindWindow("Chrome_WidgetWin_1", vbNullString)
+' v4.7: about 3 s for the page to show - and for the analyst, if Google shows
+' its check, to reach for the mouse. Any mouse or keyboard use now stops the
+' tool before Ctrl+P (AskBeforeSave), so the print box doesn't cover the page.
+If Not askedCheck And Not m_visibleCheckDeclined Then
+If AnalystActsWithin(t(3)) Then GoTo AskBeforeSave
+Else
 SmartWait t(1.5)
+End If
 
 ' Edge finding its window handle does NOT mean Edge has focus -
 ' Windows' foreground-lock can leave Excel as the active window
@@ -4025,7 +4052,14 @@ End If
 End If
 
 wsh.SendKeys "^p"
+' v4.7: mouse or keyboard use while the print box opens means the analyst is
+' reaching for Google's page under it - no Enter; stop and ask instead.
+If Not askedCheck And Not m_visibleCheckDeclined Then
+If AnalystActsWithin(t(3)) Then GoTo AskBeforeSave
+Else
 SmartWait t(3)
+End If
+If bAbort Then GoTo EmergencyClose
 wsh.SendKeys "{ENTER}"
 
 saveWindowReady = False
@@ -4223,6 +4257,30 @@ SafeCloseBrowserTab wsh
 SmartWait t(0.5)
 Exit Function
 
+AskBeforeSave:
+' v4.7 - the mouse or keyboard was used before the page was saved: the analyst
+' is clearing Google's check, or reaching for it (the print box may be over the
+' page). Nothing more is sent to Edge until they answer; asked once per search.
+askedCheck = True
+LogStep "  VISIBLE: mouse or keyboard used before the save - asking the analyst " & _
+"to clear Google's check first"
+Select Case AskAnalystToClearCheck(True)
+Case IDYES
+LogStep "  VISIBLE: analyst cleared the check - saving the page"
+retryPrint = 0
+clearedCheck = True
+GoTo AttemptPrint
+Case IDNO
+LogStep "  VISIBLE: analyst skipped this search before it was saved - nothing saved"
+Case Else
+m_visibleCheckDeclined = True
+LogStep "  VISIBLE: analyst skipped this search before it was saved - nothing saved, " & _
+"no more asks this run"
+End Select
+SafeCloseBrowserTab wsh
+PrintSearchToPDF_Interactive = False
+Exit Function
+
 FuncFail:
 On Error Resume Next
 SafeCloseBrowserTab wsh
@@ -4230,12 +4288,13 @@ PrintSearchToPDF_Interactive = False
 End Function
 
 ' Asks the analyst to clear Google's check in the Edge tab a Visible search
-' just printed (v4.3). The caller brings that Edge window to the front (any
-' Edge window if none is), and the box is shown over it - not over Excel, as
-' TopMostMsgBox does - so the page stays in view
-' while they click. Returns IDYES (the results are showing: save again),
+' just printed (v4.3) - or, with beforeSave (v4.7), is about to print, after
+' they used the mouse or keyboard. The caller brings that Edge window to the
+' front (any Edge window if none is), and the box is shown over it - not over
+' Excel, as TopMostMsgBox does - so the page stays in view
+' while they click. Returns IDYES (the results are showing: save the page),
 ' IDNO (skip this search) or IDCANCEL (skip, and stop asking this run).
-Private Function AskAnalystToClearCheck() As Long
+Private Function AskAnalystToClearCheck(Optional ByVal beforeSave As Boolean = False) As Long
 #If VBA7 Then
 Dim hB As LongPtr
 #Else
@@ -4249,6 +4308,24 @@ If hB <> 0 Then ForceForeground hB
 End If
 SmartWait 0.5, True
 On Error GoTo 0
+If beforeSave Then
+msg = "The tool stopped before saving this search because the mouse or keyboard " & _
+"was used - so you can clear Google's check if it is showing (its 'Verifying your " & _
+"request' page or its 'I'm not a robot' box). Google wants a person to clear its " & _
+"checks, so the tool doesn't." & vbCrLf & vbCrLf & _
+"In the Edge window:" & vbCrLf & _
+"  - If Edge's print box is open, close it with its Cancel button - not ESC, " & _
+"which stops the whole run." & vbCrLf & _
+"  - 'Verifying your request': wait for the Continue button to turn blue, then " & _
+"click it. Don't refresh the page." & vbCrLf & _
+"  - 'I'm not a robot': tick it and complete the check." & vbCrLf & _
+"  - Then let the results load." & vbCrLf & vbCrLf & _
+"Yes - the results are showing (even if Google found nothing): save the page." & _
+vbCrLf & _
+"No - skip this search (a page flagged earlier stays flagged)." & vbCrLf & _
+"Cancel - skip it, and don't ask again this run." & vbCrLf & vbCrLf & _
+"(Drag this box aside if it covers the page.)"
+Else
 msg = "The page saved for this search is small: Google is showing a check in place " & _
 "of the results - its 'Verifying your request' page or its 'I'm not a robot' box - " & _
 "or it found very little. Google wants a person to clear its checks, so the tool " & _
@@ -4263,9 +4340,43 @@ msg = "The page saved for this search is small: Google is showing a check in pla
 "No - skip this search (it stays flagged)." & vbCrLf & _
 "Cancel - skip it, and don't ask again this run." & vbCrLf & vbCrLf & _
 "(Drag this box aside if it covers the page.)"
+End If
 Beep
 AskAnalystToClearCheck = MessageBoxW(0, StrPtr(msg), StrPtr("Clear Google's Check"), _
 MB_YESNOCANCEL Or MB_ICONWARNING Or MB_TOPMOST Or MB_SETFOREGROUND Or MB_SYSTEMMODAL)
+End Function
+
+' Waits secs, as SmartWait does (ESC still stops the run), but returns True as
+' soon as the mouse or keyboard is used (v4.7). It starts counting a moment
+' after it is called, so the tool's own keystrokes just before don't count.
+Private Function AnalystActsWithin(ByVal secs As Single) As Boolean
+Dim baseTick As Long, i As Long, n As Long
+SmartWait 0.3
+If bAbort Then Exit Function
+baseTick = GetTickCount()
+n = CLng(secs * 10)
+For i = 1 To n
+SmartWait 0.1
+If bAbort Then Exit Function
+If InputSince(baseTick) Then
+AnalystActsWithin = True
+Exit Function
+End If
+Next i
+End Function
+
+' True when the mouse or keyboard was used after baseTick (v4.7). Ticks are
+' compared as Double, with the 49.7-day wrap of the tick count allowed for.
+Private Function InputSince(ByVal baseTick As Long) As Boolean
+Dim lii As LASTINPUTINFO, d As Double
+On Error GoTo Done
+lii.cbSize = Len(lii)
+If GetLastInputInfo(lii) = 0 Then Exit Function
+d = CDbl(lii.dwTime) - CDbl(baseTick)
+If d > 2147483647# Then d = d - 4294967296#
+If d < -2147483648# Then d = d + 4294967296#
+InputSince = (d > 0)
+Done:
 End Function
 
 ' Asked when the page saved again after the analyst's Yes is still small
